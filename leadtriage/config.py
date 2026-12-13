@@ -1,0 +1,67 @@
+"""Central configuration: business profile + rubric thresholds.
+
+Everything you'd tune for a different client lives here (or in .env).
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+try:  # optional dependency
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Who we are replying as. Used in prompts, templates and scoring."""
+
+    business_name: str
+    sender_name: str
+    booking_link: str
+    resources_link: str
+    min_budget_usd: float
+    services: tuple[str, ...]
+
+
+def load_profile() -> Profile:
+    return Profile(
+        business_name=os.getenv("BUSINESS_NAME", "Acme Digital Studio"),
+        sender_name=os.getenv("SENDER_NAME", "Alex"),
+        booking_link=os.getenv("BOOKING_LINK", "https://cal.com/your-handle/intro-call"),
+        resources_link=os.getenv("RESOURCES_LINK", "https://example.com/resources"),
+        min_budget_usd=float(os.getenv("MIN_BUDGET_USD", "2000")),
+        services=(
+            "workflow automation",
+            "CRM setup & integrations",
+            "websites & web apps",
+            "dashboards & reporting",
+            "AI assistants & chatbots",
+        ),
+    )
+
+
+PROFILE = load_profile()
+DB_PATH = os.getenv("DB_PATH", "leads.db")
+MODEL = os.getenv("LEAD_AGENT_MODEL", "claude-haiku-5-5")
+
+# ---- Rubric thresholds (see README for the full table) --------------------
+HOT_MIN_SCORE = 5            # score >= this (plus a budget/urgency gate) -> Hot
+LOW_MAX_SCORE = -1           # score <= this -> Low-Fit
+HARD_LOW_BUDGET_RATIO = 0.15  # budget < 15% of floor -> automatic Low-Fit
+SOFT_LOW_BUDGET_RATIO = 0.50  # budget 50-100% of floor -> mild penalty (smaller phase may fit)
+
+# ---- Data-handling limits --------------------------------------------------
+MAX_MESSAGE_CHARS = 2000      # we never store or send more than this per lead
+
+# Rough static FX (to USD) so "₹6 lakh" can be compared with a USD floor.
+# Good enough for qualification; replace with a live rate if you need precision.
+FX_TO_USD = {
+    "$": 1.0, "us$": 1.0, "usd": 1.0, "dollar": 1.0, "dollars": 1.0,
+    "₹": 0.012, "rs": 0.012, "inr": 0.012, "rupee": 0.012, "rupees": 0.012,
+    "€": 1.08, "eur": 1.08,
+    "£": 1.27, "gbp": 1.27,
+}
