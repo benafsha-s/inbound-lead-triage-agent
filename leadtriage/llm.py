@@ -14,13 +14,15 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Protocol, TypeVar
+import time
+from typing import Callable, Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from .config import MODEL, PROFILE, Profile
+from .config import LLM_TIMEOUT_S, MODEL, PROFILE, Profile
 from .drafts import ASK_LABELS, decline_hint, template_draft
 from .models import DraftContent, Lead, LLMTriage, RuleResult, Tier
+from .safety import scrub
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -98,7 +100,8 @@ class AnthropicLLM:
     def __init__(self, model: str = MODEL, profile: Profile = PROFILE):
         import anthropic  # lazy: mock mode works without the package
 
-        self.client = anthropic.Anthropic(timeout=30.0, max_retries=2)
+        # Short timeout + one SDK retry: a webhook sender is waiting, so we prefer a fast fallback to a slow answer.
+        self.client = anthropic.Anthropic(timeout=LLM_TIMEOUT_S, max_retries=1)
         self.model = model
         self.profile = profile
 
@@ -162,16 +165,29 @@ class MockLLM:
 # Never-crash wrapper
 # --------------------------------------------------------------------------
 class SafeLLM:
-    """Returns (result, engine, error). engine is one of: llm | mock | mock-fallback."""
+    """Returns (result, engine, error). engine is one of: llm | mock | mock-fallback.
 
-    MAX_FAILURES = 2  # after this many consecutive failures, stop calling the API for the rest of the run
+    Never raises. A lead must never be lost because the model is slow, down, over budget or wrong.
+      * gate()     : daily-cap check; False -> fall back to offline rules (fails closed if the check itself errors)
+      * breaker    : after MAX_FAILURES consecutive errors, skip the API for COOLDOWN_S, then try again
+      * error text : scrubbed of emails, phones and API keys before it is stored or logged
+    """
 
-    def __init__(self, primary: LLMClient | None = None, note: str | None = None):
-        self.primary, self.mock, self.failures, self.note = primary, MockLLM(), 0, note
+    MAX_FAILURES = 2
+    COOLDOWN_S = 60.0
+
+    def __init__(self, primary: LLMClient | None = None, note: str | None = None,
+                 gate: Callable[[], bool] | None = None):
+        self.primary, self.mock, self.note, self.gate = primary, MockLLM(), note, gate
+        self.failures, self.open_until = 0, 0.0
 
     @property
     def model(self) -> str | None:
         return getattr(self.primary, "model", None)
+
+    @property
+    def is_live(self) -> bool:
+        return self.primary is not None
 
     @property
     def label(self) -> str:
@@ -179,18 +195,30 @@ class SafeLLM:
             return f"MOCK mode ({self.note or 'offline, deterministic'})"
         return f"LIVE: {self.model} (falls back to mock on error)"
 
+    def _fallback(self, fn: str, args: tuple, reason: str):
+        return getattr(self.mock, fn)(*args), "mock-fallback", reason
+
     def _run(self, fn: str, *args):
         if self.primary is None:
             return getattr(self.mock, fn)(*args), "mock", None
-        if self.failures >= self.MAX_FAILURES:
-            return getattr(self.mock, fn)(*args), "mock-fallback", "LLM disabled after repeated failures"
+        if self.failures >= self.MAX_FAILURES and time.monotonic() < self.open_until:
+            return self._fallback(fn, args, "LLM paused after repeated failures; using offline rules")
+        if self.gate is not None:
+            try:
+                allowed = self.gate()
+            except Exception:  # noqa: BLE001 - budget check broke: fail closed, never spend blindly
+                allowed = False
+            if not allowed:
+                return self._fallback(fn, args, "daily LLM call cap reached; using offline rules")
         try:
             out = getattr(self.primary, fn)(*args)
             self.failures = 0
             return out, "llm", None
-        except Exception as e:  # noqa: BLE001 - any failure must degrade gracefully
+        except Exception as e:  # noqa: BLE001 - any failure (timeout, 5xx, bad JSON) must degrade gracefully
             self.failures += 1
-            return getattr(self.mock, fn)(*args), "mock-fallback", f"{type(e).__name__}: {str(e)[:160]}"
+            if self.failures >= self.MAX_FAILURES:
+                self.open_until = time.monotonic() + self.COOLDOWN_S
+            return self._fallback(fn, args, scrub(f"{type(e).__name__}: {e}")[:160])
 
     def triage(self, lead: Lead, rules: RuleResult):
         return self._run("triage", lead, rules)
@@ -199,12 +227,13 @@ class SafeLLM:
         return self._run("draft", lead, tier, rules)
 
 
-def build_llm(force_mock: bool = False) -> SafeLLM:
+def build_llm(force_mock: bool = False, budget=None) -> SafeLLM:
+    """`budget` is an object with .reserve() -> bool (see budget.LLMBudget); only used for live calls."""
     if force_mock:
         return SafeLLM(None, "forced with --mock")
     if not os.getenv("ANTHROPIC_API_KEY"):
         return SafeLLM(None, "no ANTHROPIC_API_KEY set")
     try:
-        return SafeLLM(AnthropicLLM())
+        return SafeLLM(AnthropicLLM(), gate=budget.reserve if budget is not None else None)
     except ImportError:
         return SafeLLM(None, "`anthropic` package not installed")

@@ -7,8 +7,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from rich import box
@@ -18,24 +22,20 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
 
-from .config import DB_PATH
+from .budget import LLMBudget
+from .config import DB_PATH, LLM_DAILY_CAP
 from .db import Store
 from .llm import build_llm
 from .models import DraftStatus
-from .pipeline import run_file, send_draft
+from .pipeline import recover_untriaged, run_file, send_draft
+from .safety import mask_email, scrub
+from .webhook import WEBHOOK_PATH, WebhookConfig, WebhookService
 
 console = Console()
 STYLE = {"Hot": "bold red", "Warm": "bold yellow", "Low-Fit / Spam": "dim"}
 LABEL = {"Hot": "HOT", "Warm": "WARM", "Low-Fit / Spam": "LOW-FIT"}
 # NB: square brackets are rich markup; "[a]pprove" would be swallowed as a style tag.
 REVIEW_PROMPT = "(a)pprove  (r)eject  (s)kip  (q)uit"
-
-
-def mask_email(email: str | None) -> str:
-    if not email:
-        return "(no email)"
-    user, _, domain = email.partition("@")
-    return f"{user[:1]}***@{domain}"
 
 
 def badge(tier: str, review: bool = False) -> str:
@@ -51,7 +51,7 @@ def cmd_run(a) -> int:
     store = Store(a.db)
     if a.reset:
         store.reset()
-    llm = build_llm(force_mock=a.mock)
+    llm = build_llm(force_mock=a.mock, budget=LLMBudget(a.db, LLM_DAILY_CAP))
     console.print(Panel(f"[bold]Inbound Lead Triage[/]  ·  engine: {escape(llm.label)}", box=box.ROUNDED))
     outcomes, notes = run_file(Path(a.path), store, llm)
 
@@ -179,6 +179,108 @@ def cmd_purge(a) -> int:
     return 0
 
 
+def _banner(llm, cfg: WebhookConfig, db: str, used: int) -> Panel:
+    if llm.is_live:
+        mode = (f"[bold white on red] LIVE MODE [/]  LLM calls ENABLED ({escape(str(llm.model))}); "
+                f"daily cap {LLM_DAILY_CAP}, used today {used}. Falls back to offline rules when the cap/API fails.")
+    else:
+        mode = (f"[bold black on green] MOCK MODE [/]  {escape(llm.note or 'offline')}. "
+                "No LLM calls, nothing leaves this machine.")
+    exposed = cfg.host not in ("127.0.0.1", "localhost", "::1")
+    lines = [
+        mode,
+        f"Listening   : http://{cfg.host}:{cfg.port}{WEBHOOK_PATH}   (health: /health)"
+        + ("   [bold yellow]⚠ not loopback: put HTTPS in front[/]" if exposed else "   [dim](loopback only)[/]"),
+        f"Auth        : X-Webhook-Secret or X-Signature-256 (HMAC-SHA256), secret from env/.env ({len(cfg.secret)} chars)",
+        f"Limits      : {cfg.rate_limit_per_min} req/min/IP · body ≤ {cfg.max_body_bytes // 1024} KB · "
+        f"message ≤ {cfg.max_message_chars} chars · {cfg.max_concurrent} concurrent",
+        f"Database    : {escape(db)}  (audit_log is append-only)",
+        "[green]Approval gate: webhook leads only ever create pending_approval drafts. Nothing is sent.[/]",
+    ]
+    return Panel("\n".join(lines), title="Lead Triage Webhook", box=box.ROUNDED)
+
+
+def cmd_serve(a) -> int:
+    from .server import make_server, setup_logging
+
+    cfg = WebhookConfig.from_env()
+    if a.host:
+        cfg = WebhookConfig(**{**cfg.__dict__, "host": a.host})
+    if a.port:
+        cfg = WebhookConfig(**{**cfg.__dict__, "port": a.port})
+    if (problem := cfg.problem()):                       # fail closed: no secret, no server
+        console.print(f"[bold red]Refusing to start:[/] {escape(problem)}")
+        return 2
+
+    Store(a.db).close()                                  # create/upgrade the schema once
+    budget = LLMBudget(a.db, LLM_DAILY_CAP)
+    llm = build_llm(force_mock=a.mock, budget=budget)
+    setup_logging("LIVE" if llm.is_live else "MOCK", secrets=(cfg.secret,))
+    service = WebhookService(cfg, a.db, llm)
+
+    with Store(a.db, init_schema=False) as s:            # crash recovery: nothing saved may stay unscored
+        recovered = recover_untriaged(s, llm)
+    console.print(_banner(llm, cfg, a.db, budget.used_today() if llm.is_live else 0))
+    if recovered:
+        console.print(f"[yellow]Recovered {recovered} lead(s) that were saved but never scored.[/]")
+
+    try:
+        server = make_server(service, cfg.host, cfg.port)
+    except OSError as e:
+        console.print(f"[bold red]Cannot listen on {cfg.host}:{cfg.port}:[/] {escape(scrub(str(e)))}  "
+                      "(is another copy already running? try --port)")
+        return 1
+    console.print("[dim]Ctrl+C to stop.[/]\n")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        console.print("\n[dim]Stopped.[/]")
+    finally:
+        server.server_close()
+    return 0
+
+
+def cmd_recover(a) -> int:
+    llm = build_llm(force_mock=a.mock, budget=LLMBudget(a.db, LLM_DAILY_CAP))
+    with Store(a.db) as s:
+        n = recover_untriaged(s, llm)
+    console.print(f"Recovered {n} saved-but-unscored lead(s).")
+    return 0
+
+
+def cmd_post(a) -> int:
+    """Test client. Reads the JSON payload from a FILE, so there is no cmd.exe quoting or code-page trouble."""
+    cfg = WebhookConfig.from_env()
+    secret = a.secret if a.secret is not None else cfg.secret
+    if not secret:
+        console.print("[red]No secret. Set WEBHOOK_SECRET (env or .env) or pass --secret.[/]")
+        return 2
+    data = Path(a.file).read_bytes()
+    url = a.url or f"http://{cfg.host}:{cfg.port}{WEBHOOK_PATH}"
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if a.hmac:
+        headers["X-Signature-256"] = "sha256=" + hmac.new(secret.encode(), data, hashlib.sha256).hexdigest()
+    else:
+        headers["X-Webhook-Secret"] = secret
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # never route loopback via a proxy
+    try:
+        with opener.open(urllib.request.Request(url, data=data, headers=headers, method="POST"), timeout=20) as r:
+            status, body = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, body = e.code, e.read()
+    except (urllib.error.URLError, OSError) as e:
+        console.print(f"[red]Cannot reach {escape(url)}:[/] {escape(scrub(str(e)))}  (is `serve` running?)")
+        return 1
+    try:
+        pretty = json.dumps(json.loads(body), indent=2, ensure_ascii=False)
+    except ValueError:
+        pretty = body.decode("utf-8", "replace")[:500]
+    colour = "green" if status < 300 else "yellow" if status < 500 else "red"
+    console.print(f"[{colour}]HTTP {status}[/]")
+    console.print(escape(pretty))
+    return 0 if status < 300 else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="leadtriage", description="Inbound lead triage with human approval.")
     p.add_argument("--db", default=DB_PATH, help="SQLite path (default: leads.db)")
@@ -211,6 +313,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     pg = sub.add_parser("purge", help="delete leads older than N days")
     pg.add_argument("--days", type=int, required=True); pg.set_defaults(fn=cmd_purge)
+
+    sv = sub.add_parser("serve", help="start the inbound webhook server")
+    sv.add_argument("--mock", action="store_true", help="force offline mock mode (no LLM calls)")
+    sv.add_argument("--host", help="bind address (default 127.0.0.1)")
+    sv.add_argument("--port", type=int, help="port (default 8787)")
+    sv.set_defaults(fn=cmd_serve)
+
+    rc = sub.add_parser("recover", help="triage leads that were saved but never scored")
+    rc.add_argument("--mock", action="store_true"); rc.set_defaults(fn=cmd_recover)
+
+    po = sub.add_parser("post", help="send a JSON file to the webhook (test client)")
+    po.add_argument("file"); po.add_argument("--url"); po.add_argument("--secret", help="override the secret (e.g. to demo a 401)")
+    po.add_argument("--hmac", action="store_true", help="sign with X-Signature-256 instead of X-Webhook-Secret")
+    po.set_defaults(fn=cmd_post)
     return p
 
 

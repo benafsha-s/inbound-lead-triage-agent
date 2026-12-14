@@ -79,10 +79,15 @@ def template_draft(lead: Lead, tier: Tier, *, tags: list[str], missing: list[str
 _URL = re.compile(r"https?://[^\s)>\]]+", re.I)
 
 
+_JUNK = re.compile(r"\b(?:None|null|undefined|NaN)\b|\{\{|\}\}|\{[a-z_ ]+\}|\[(?:first ?name|name|company|your name)\]")
+
+
 def validate_draft(content: DraftContent, profile: Profile = PROFILE) -> str | None:
     """Return an error string if the draft breaks a rule, else None."""
     if not content.body.strip() or not content.subject.strip():
         return "empty subject or body"
+    if _JUNK.search(content.subject) or _JUNK.search(content.body):
+        return "draft contains a null/None value or an unfilled placeholder"
     allowed = (profile.booking_link, profile.resources_link)
     for url in _URL.findall(content.body):
         url = url.rstrip(".,;:!?")

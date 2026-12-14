@@ -44,9 +44,20 @@ def load_profile() -> Profile:
     )
 
 
+def _num(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except ValueError:
+        return float(default)
+
+
 PROFILE = load_profile()
 DB_PATH = os.getenv("DB_PATH", "leads.db")
 MODEL = os.getenv("LEAD_AGENT_MODEL", "claude-haiku-5-5")
+
+# ---- LLM cost controls ------------------------------------------------------
+LLM_DAILY_CAP = int(_num("LLM_DAILY_CAP", 200))   # model operations per UTC day (one lead ~ 2: triage + draft)
+LLM_TIMEOUT_S = _num("LLM_TIMEOUT_S", 15)         # per API call; on timeout we fall back to offline rules
 
 # ---- Rubric thresholds (see README for the full table) --------------------
 HOT_MIN_SCORE = 5            # score >= this (plus a budget/urgency gate) -> Hot
@@ -55,7 +66,7 @@ HARD_LOW_BUDGET_RATIO = 0.15  # budget < 15% of floor -> automatic Low-Fit
 SOFT_LOW_BUDGET_RATIO = 0.50  # budget 50-100% of floor -> mild penalty (smaller phase may fit)
 
 # ---- Data-handling limits --------------------------------------------------
-MAX_MESSAGE_CHARS = 2000      # we never store or send more than this per lead
+MAX_MESSAGE_CHARS = 4000      # we never store or send more than this per lead (webhook rejects longer with 413)
 
 # Rough static FX (to USD) so "₹6 lakh" can be compared with a USD floor.
 # Good enough for qualification; replace with a live rate if you need precision.

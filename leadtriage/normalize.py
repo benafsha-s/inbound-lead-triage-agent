@@ -29,7 +29,10 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "budget": ("budget", "budget_range", "est_budget", "estimated_budget"),
     "timeline": ("timeline", "timeframe", "deadline", "when", "start_date", "urgency"),
 }
-_EMPTY = {"", "n/a", "na", "none", "null", "-", "--", "unknown", "nan"}
+_EMPTY = {"", "n/a", "n.a.", "na", "none", "null", "nil", "undefined", "-", "--", "unknown", "nan", "tbd",
+          "to be decided", "not provided", "not applicable"}
+# Unresolved template variables that form/automation tools sometimes send verbatim, e.g. {{contact.name}}
+_PLACEHOLDER = re.compile(r"^\s*(?:\{\{.*\}\}|\$\{.*\}|<<.*>>|\[\[.*\]\]|%[A-Za-z_][\w.]*%)\s*$")
 
 FREE_EMAIL_DOMAINS = {
     "gmail.com", "yahoo.com", "yahoo.in", "outlook.com", "hotmail.com", "live.com", "icloud.com",
@@ -48,12 +51,18 @@ def _key(k: object) -> str:
 
 
 def _pick(rec: dict, field: str) -> str | None:
+    """First usable value for a field, treated strictly as PLAIN TEXT: tags/scripts stripped,
+    control chars removed, length capped. Blanks, 'null'/'N/A' and unresolved {{placeholders}} count as missing."""
+    limit = MAX_MESSAGE_CHARS if field == "message" else 200
     for alias in ALIASES[field]:
         v = rec.get(alias)
-        if v is None:
+        if v is None or _PLACEHOLDER.match(str(v)):
             continue
-        s = str(v).strip()
-        if s.lower() not in _EMPTY:
+        if field == "email":  # keep "Name <a@b.com>" intact; the email regex extracts the address later
+            s = re.sub(r"[\x00-\x1f\x7f]", " ", str(v)).strip()[:limit]
+        else:
+            s = clean_text(str(v), limit)
+        if s and s.lower() not in _EMPTY:
             return s
     return None
 
@@ -103,16 +112,15 @@ def _first_money(text: str) -> tuple[float, str] | None:
     return None
 
 
-def _bare_amount(text: str) -> tuple[float, str] | None:
-    """'10k' with no currency near a budget word: assume USD (flagged as ambiguous by the caller)."""
+def _bare_amount(text: str) -> tuple[float | None, str] | None:
+    """'10k' with no currency symbol. Rs 10k vs $10k is an 80x difference, so we do NOT guess:
+    the amount is reported as unclear (usd=None) and the reviewer / Warm draft asks for it."""
     m = _BARE.search(text)
-    if not m:
-        return None
-    return float(m.group("n").replace(",", "")) * _MULT[m.group("m").lower()], m.group(0)
+    return (None, m.group(0)) if m else None
 
 
-def parse_budget(text: str | None, is_field: bool = False) -> tuple[float, str] | None:
-    """Return (usd, matched_text) or None.
+def parse_budget(text: str | None, is_field: bool = False) -> tuple[float | None, str] | None:
+    """Return (usd, matched_text), (None, matched_text) if an amount is present but its currency is unclear, or None.
 
     Message text only counts when a budget-ish word is nearby, so "$18/hour" in a vendor pitch
     or "we raised $2M" is not mistaken for the lead's budget.
@@ -232,8 +240,11 @@ def normalize(record: dict, source: str = "unknown") -> Lead:
     # Budget: explicit field first, then message text (context-gated)
     b_field = _pick(rec, "budget")
     hit = parse_budget(b_field, is_field=True) if b_field else None
-    hit = hit or parse_budget(message)
-    budget_usd, budget_text = (hit[0], b_field or hit[1]) if hit else (None, b_field)
+    budget_text = b_field
+    if hit is None:  # field missing/unreadable: look in the message (only near budget-ish words)
+        hit = parse_budget(message)
+        budget_text = hit[1] if hit else b_field
+    budget_usd = hit[0] if hit else None
 
     # Timeline: explicit field first, then message
     t_field = _pick(rec, "timeline")

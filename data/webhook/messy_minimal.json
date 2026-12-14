@@ -1,0 +1,13 @@
+{
+  "name": null,
+  "email": "",
+  "company": "{{contact.company}}",
+  "role": "N/A",
+  "budget": 50000,
+  "timeline": "",
+  "channel": null,
+  "phone": {
+    "home": "ignored"
+  },
+  "message": "hi, do you do chatbots for clinics? need one for appointment booking"
+}

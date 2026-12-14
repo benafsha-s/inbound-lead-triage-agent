@@ -82,14 +82,17 @@ _GENERIC_GREETING = re.compile(r"\bdear (?:sir|madam|sir/madam|sir or madam)\b",
 
 def evaluate(lead: Lead, profile: Profile = PROFILE) -> RuleResult:
     text = " ".join(filter(None, [lead.message, lead.budget_text, lead.timeline_text]))
+    # Prompt-injection is scanned in EVERY free-text field, because name/company/role also reach the model.
+    all_text = " ".join(filter(None, [lead.name, lead.company, lead.role, text]))
     hard: list[Signal] = []
     soft: list[Signal] = []
     floor = profile.min_budget_usd
 
     # ---- 1) Hard disqualifiers ---------------------------------------------
     for key, (label, patterns) in HARD_PATTERNS.items():
+        scan = all_text if key == "prompt_injection" else text
         for pat in patterns:
-            if (m := pat.search(text)):
+            if (m := pat.search(scan)):
                 hard.append(Signal(key=key, reason=f"{label} (matched '{m.group(0).strip()[:40]}')"))
                 break
     if lead.email_type == "disposable":
