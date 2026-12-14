@@ -3,7 +3,7 @@
 Turns messy inbound leads into **Hot / Warm / Low-Fit** decisions with a plain-English reason, drafts a reply for each,
 and **never sends anything without human approval**. Rules + LLM, SQLite audit log, runs offline in mock mode.
 
-## Quickstart (Python 3.10+)
+## Quickstart (Python 3.10+; on Windows use `py -m leadtriage ...`)
 
 ```bash
 pip install -r requirements.txt
