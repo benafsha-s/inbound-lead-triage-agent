@@ -1,7 +1,0 @@
-pydantic>=2.5
-rich>=13.7
-# Optional: only needed for live LLM mode (mock mode runs without them)
-anthropic>=0.40
-python-dotenv>=1.0
-# Dev
-pytest>=8.0
