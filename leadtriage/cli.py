@@ -10,7 +10,9 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -19,11 +21,13 @@ from rich import box
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
+from . import edit as edit_mod
+from .alerts import AlertConfig, AlertDispatcher, HotLeadAlert
 from .budget import LLMBudget
-from .config import DB_PATH, LLM_DAILY_CAP
+from .config import DB_PATH, LLM_DAILY_CAP, REVIEWER
 from .db import Store
 from .llm import build_llm
 from .models import DraftStatus
@@ -35,7 +39,7 @@ console = Console()
 STYLE = {"Hot": "bold red", "Warm": "bold yellow", "Low-Fit / Spam": "dim"}
 LABEL = {"Hot": "HOT", "Warm": "WARM", "Low-Fit / Spam": "LOW-FIT"}
 # NB: square brackets are rich markup; "[a]pprove" would be swallowed as a style tag.
-REVIEW_PROMPT = "(a)pprove  (r)eject  (s)kip  (q)uit"
+REVIEW_PROMPT = "(a)pprove  (e)dit  (r)eject  (s)kip  (q)uit"
 
 
 def badge(tier: str, review: bool = False) -> str:
@@ -47,13 +51,26 @@ def who(name, company, channel) -> str:
 
 
 # ---- commands --------------------------------------------------------------
+def _print_alert(alert: HotLeadAlert) -> None:
+    console.print(Panel(escape(alert.to_text()), title="[bold white on red] HOT LEAD ALERT [/]",
+                        border_style="red", box=box.HEAVY))
+
+
+def make_alerts(llm, sink=None) -> AlertDispatcher:
+    """Alert dispatcher for this run. The remote webhook target is only REAL when the system is LIVE."""
+    return AlertDispatcher(AlertConfig.from_env(), network=llm.is_live,
+                           mode="LIVE" if llm.is_live else "MOCK", console_sink=sink)
+
+
 def cmd_run(a) -> int:
     store = Store(a.db)
     if a.reset:
         store.reset()
     llm = build_llm(force_mock=a.mock, budget=LLMBudget(a.db, LLM_DAILY_CAP))
     console.print(Panel(f"[bold]Inbound Lead Triage[/]  ·  engine: {escape(llm.label)}", box=box.ROUNDED))
-    outcomes, notes = run_file(Path(a.path), store, llm)
+    collected: list[HotLeadAlert] = []
+    alerts = make_alerts(llm, sink=collected.append)
+    outcomes, notes = run_file(Path(a.path), store, llm, alerts=alerts)
 
     table = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False)
     for col, kw in (("Draft", {"width": 5}), ("Lead", {"ratio": 2}), ("Tier", {"width": 14}),
@@ -72,6 +89,9 @@ def cmd_run(a) -> int:
     console.print(f"\n[bold red]Hot {counts['Hot']}[/]  [bold yellow]Warm {counts['Warm']}[/]  "
                   f"[dim]Low-Fit {counts['Low-Fit / Spam']}[/]   ·   {len(outcomes)} drafts [bold]pending approval[/]"
                   + (f"   ·   [magenta]{fallback} used mock fallback[/]" if fallback else ""))
+    if collected:
+        console.print(Panel("\n\n".join(escape(x.to_text()) for x in collected), border_style="red",
+                            title=f"[bold red]🔥 {len(collected)} Hot-lead alert(s)[/]  [dim]{escape(alerts.describe())}[/]"))
     console.print("[green]Nothing has been sent.[/] Review drafts with: [bold]python -m leadtriage review[/]")
     return 0
 
@@ -85,7 +105,10 @@ def _draft_panel(r) -> Panel:
             f"[dim]Why:[/] {escape(r['reason'])}\n"
             + (f"[dim]AI note:[/] {escape(r['ai_note'])}\n" if r["ai_note"] else "")
             + (f"[dim]Signals:[/] {pts}\n" if pts else "")
-            + f"[dim]Suggested:[/] {escape(r['suggested_action'])}")
+            + f"[dim]Suggested:[/] {escape(r['suggested_action'])}"
+            + (f"\n[dim]Edited:[/] {r['edit_count']}× (last by {escape(r['edited_by'] or 'unknown')})"
+               "  [dim]· `show <id> --diff` compares with the original[/]" if r["edit_count"] else "")
+            + (f"\n[dim]Approved by:[/] {escape(r['approved_by'] or 'unknown')}" if r["status"] == "approved" else ""))
     draft = f"[bold]Subject:[/] {escape(r['subject'])}\n\n{escape(r['body'])}"
     return Panel(f"{head}\n\n{draft}", title=f"Draft #{r['draft_id']}  ·  {r['status']}", box=box.ROUNDED)
 
@@ -96,19 +119,125 @@ def cmd_review(a) -> int:
     if not rows:
         console.print("No drafts pending approval.")
         return 0
-    for r in rows:
-        console.print(_draft_panel(r))
-        choice = Prompt.ask(REVIEW_PROMPT, choices=["a", "r", "s", "q"], default="s")
+    for row in rows:
+        while True:
+            r = store.get_draft(row["draft_id"])          # fresh copy: it may have just been edited
+            console.print(_draft_panel(r))
+            choice = Prompt.ask(REVIEW_PROMPT, choices=["a", "e", "r", "s", "q"], default="s")
+            if choice == "e":
+                _review_edit(store, r)
+                continue
+            break
         if choice == "q":
             break
         if choice == "a":
-            store.set_status(r["draft_id"], DraftStatus.APPROVED)
+            store.set_status(r["draft_id"], DraftStatus.APPROVED, reviewer=REVIEWER)
             console.print("[green]✓ approved (not sent)[/]\n")
         elif choice == "r":
             note = Prompt.ask("Reason (optional)", default="")
-            store.set_status(r["draft_id"], DraftStatus.REJECTED, note or None)
+            store.set_status(r["draft_id"], DraftStatus.REJECTED, note or None, reviewer=REVIEWER)
             console.print("[red]✗ rejected[/]\n")
     return 0
+
+
+# ---- edit-before-approve ---------------------------------------------------------------------------
+def _print_diff(old_s: str, old_b: str, new_s: str, new_b: str, old_label: str, new_label: str) -> None:
+    lines = edit_mod.diff_lines(old_s, old_b, new_s, new_b, old_label, new_label)
+    if not lines:
+        console.print("[dim]No differences.[/]")
+        return
+    for ln in lines:
+        style = "green" if ln.startswith("+") and not ln.startswith("+++") else \
+                "red" if ln.startswith("-") and not ln.startswith("---") else "cyan" if ln.startswith("@@") else "dim"
+        console.print(f"[{style}]{escape(ln)}[/]")
+
+
+def _edit_via_editor(r) -> str | None:
+    """Write the draft to a temp file, open the user's editor, return the saved text (None = cancelled)."""
+    fd, path = tempfile.mkstemp(prefix=f"draft{r['draft_id']}_", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(edit_mod.format_draft_file(r["subject"], r["body"]))
+        console.print(f"Opening [bold]{escape(' '.join(edit_mod.editor_command()))}[/] ...")
+        edit_mod.launch_editor(path)
+        answer = Prompt.ask("Press Enter after you have SAVED and CLOSED the editor (or type q to cancel)", default="")
+        if answer.strip().lower() == "q":
+            return None
+        return edit_mod.read_draft_file(path)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            console.print(f"[dim]Could not delete the temporary file {escape(path)}[/]")
+
+
+def _apply_edit(store: Store, r, text: str, *, allow_links: bool, confirm: bool) -> int:
+    subject, body = edit_mod.normalize_edit(*edit_mod.parse_draft_file(text))
+    if (subject, body) == (r["subject"], r["body"]):
+        console.print("[yellow]No changes detected. (Did you save the file?)[/]")
+        return 0
+    check = edit_mod.check_edit(subject, body)
+    _print_diff(r["subject"], r["body"], subject, body, "current", "edited")
+    for w in check.warnings:
+        console.print(f"[yellow]⚠ {escape(w)}[/]")
+    if r["status"] == DraftStatus.APPROVED.value:
+        console.print("[yellow]This draft is APPROVED. Saving will REVOKE the approval and send it back to pending.[/]")
+    if check.new_links and confirm and not allow_links:
+        allow_links = Confirm.ask("Keep the new links?", default=False)
+    if confirm and not Confirm.ask("Save this edit?", default=False):
+        console.print("Discarded. Nothing was changed.")
+        return 0
+    res = edit_mod.apply_edit(store, r["draft_id"], subject, body, REVIEWER, allow_new_links=allow_links)
+    console.print(f"[green]✓ edit #{res['edit_count']} saved[/] (recorded in the audit log)"
+                  + ("  [yellow]approval revoked: approve again[/]" if res["approval_revoked"] else
+                     "  [dim]still pending: approve when ready[/]"))
+    return 0
+
+
+def _review_edit(store: Store, r) -> None:
+    try:
+        text = _edit_via_editor(r)
+        if text is None:
+            console.print("Cancelled.")
+            return
+        _apply_edit(store, r, text, allow_links=False, confirm=True)
+    except (edit_mod.EditError, ValueError, KeyError) as e:
+        console.print(f"[red]{escape(str(e))}[/]")
+
+
+def cmd_edit(a) -> int:
+    if a.export and a.file:
+        console.print("[red]Use --export OR --file, not both.[/]")
+        return 2
+    try:
+        with Store(a.db) as store:
+            r = store.get_draft(a.id)
+            if r is None:
+                console.print(f"[red]No draft #{a.id}[/]")
+                return 1
+            if r["status"] not in (DraftStatus.PENDING.value, DraftStatus.APPROVED.value):
+                console.print(f"[red]Draft #{a.id} is '{r['status']}' and can no longer be edited.[/]")
+                return 1
+            if a.export:
+                p = Path(a.export)
+                if p.exists() and not a.force:
+                    console.print(f"[red]{escape(str(p))} already exists. Choose another name or add --force.[/]")
+                    return 1
+                p.write_text(edit_mod.format_draft_file(r["subject"], r["body"]), encoding="utf-8")
+                console.print(f"Wrote [bold]{escape(str(p))}[/]. Edit it in any editor, save as UTF-8, then run:\n"
+                              f"  [bold]py -m leadtriage edit {a.id} --file {escape(str(p))}[/]")
+                return 0
+            if a.file:                                   # explicit file = non-interactive (scripts, tests)
+                return _apply_edit(store, r, edit_mod.read_draft_file(a.file),
+                                   allow_links=a.allow_new_links, confirm=False)
+            text = _edit_via_editor(r)
+            if text is None:
+                console.print("Cancelled.")
+                return 0
+            return _apply_edit(store, r, text, allow_links=a.allow_new_links, confirm=not a.yes)
+    except (edit_mod.EditError, KeyError, ValueError) as e:
+        console.print(f"[red]{escape(str(e))}[/]")
+        return 1
 
 
 def cmd_queue(a) -> int:
@@ -129,12 +258,17 @@ def cmd_show(a) -> int:
         console.print(f"[red]No draft #{a.id}[/]")
         return 1
     console.print(_draft_panel(r))
+    if a.diff:
+        if r["edit_count"]:
+            _print_diff(r["orig_subject"] or "", r["orig_body"] or "", r["subject"], r["body"], "original", "current")
+        else:
+            console.print("[dim]This draft has never been edited.[/]")
     return 0
 
 
 def _set(a, status: DraftStatus) -> int:
     try:
-        Store(a.db).set_status(a.id, status, getattr(a, "note", None))
+        Store(a.db).set_status(a.id, status, getattr(a, "note", None), reviewer=REVIEWER)
     except (KeyError, ValueError) as e:
         console.print(f"[red]{escape(str(e))}[/]")
         return 1
@@ -152,7 +286,7 @@ def cmd_send(a) -> int:
     for i in ids:
         try:
             to = send_draft(store, i)
-            console.print(f"[green]📤 SIMULATED send[/] draft #{i} → {escape(mask_email(to))}  [dim](v1 has no real outbound)[/]")
+            console.print(f"[green]📤 SIMULATED send[/] draft #{i} → {escape(mask_email(to))}  [dim](simulation: no real email is sent)[/]")
         except PermissionError as e:
             console.print(f"[red]⛔ {escape(str(e))}[/]")
             code = 1
@@ -163,7 +297,7 @@ def cmd_send(a) -> int:
 
 
 def cmd_audit(a) -> int:
-    rows = Store(a.db).audit(a.limit)
+    rows = Store(a.db).audit(a.limit, prefix=a.prefix)
     table = Table(box=box.SIMPLE_HEAD, expand=True)
     for c in ("Time (UTC)", "Event", "Lead", "Draft", "Detail"):
         table.add_column(c, overflow="fold")
@@ -179,7 +313,7 @@ def cmd_purge(a) -> int:
     return 0
 
 
-def _banner(llm, cfg: WebhookConfig, db: str, used: int) -> Panel:
+def _banner(llm, cfg: WebhookConfig, db: str, used: int, alerts: AlertDispatcher | None = None) -> Panel:
     if llm.is_live:
         mode = (f"[bold white on red] LIVE MODE [/]  LLM calls ENABLED ({escape(str(llm.model))}); "
                 f"daily cap {LLM_DAILY_CAP}, used today {used}. Falls back to offline rules when the cap/API fails.")
@@ -195,8 +329,13 @@ def _banner(llm, cfg: WebhookConfig, db: str, used: int) -> Panel:
         f"Limits      : {cfg.rate_limit_per_min} req/min/IP · body ≤ {cfg.max_body_bytes // 1024} KB · "
         f"message ≤ {cfg.max_message_chars} chars · {cfg.max_concurrent} concurrent",
         f"Database    : {escape(db)}  (audit_log is append-only)",
-        "[green]Approval gate: webhook leads only ever create pending_approval drafts. Nothing is sent.[/]",
     ]
+    if alerts is not None:
+        lines.append(f"Hot alerts  : {escape(alerts.describe())}")
+        lines += [f"[yellow]⚠ alerts: {escape(p)}[/]" for p in alerts.cfg.problems()]
+        if alerts.cfg.effective_pii == "full":
+            lines.append("[bold yellow]⚠ ALERT_PII=full: alerts contain real names/emails/companies[/]")
+    lines.append("[green]Approval gate: webhook leads only ever create pending_approval drafts. Nothing is sent.[/]")
     return Panel("\n".join(lines), title="Lead Triage Webhook", box=box.ROUNDED)
 
 
@@ -215,12 +354,13 @@ def cmd_serve(a) -> int:
     Store(a.db).close()                                  # create/upgrade the schema once
     budget = LLMBudget(a.db, LLM_DAILY_CAP)
     llm = build_llm(force_mock=a.mock, budget=budget)
-    setup_logging("LIVE" if llm.is_live else "MOCK", secrets=(cfg.secret,))
-    service = WebhookService(cfg, a.db, llm)
+    alerts = make_alerts(llm, sink=_print_alert)
+    setup_logging("LIVE" if llm.is_live else "MOCK", secrets=(cfg.secret, alerts.cfg.webhook_url))
+    service = WebhookService(cfg, a.db, llm, alerts=alerts)
 
     with Store(a.db, init_schema=False) as s:            # crash recovery: nothing saved may stay unscored
-        recovered = recover_untriaged(s, llm)
-    console.print(_banner(llm, cfg, a.db, budget.used_today() if llm.is_live else 0))
+        recovered = recover_untriaged(s, llm, alerts=alerts)
+    console.print(_banner(llm, cfg, a.db, budget.used_today() if llm.is_live else 0, alerts))
     if recovered:
         console.print(f"[yellow]Recovered {recovered} lead(s) that were saved but never scored.[/]")
 
@@ -243,9 +383,30 @@ def cmd_serve(a) -> int:
 def cmd_recover(a) -> int:
     llm = build_llm(force_mock=a.mock, budget=LLMBudget(a.db, LLM_DAILY_CAP))
     with Store(a.db) as s:
-        n = recover_untriaged(s, llm)
+        n = recover_untriaged(s, llm, alerts=make_alerts(llm, sink=_print_alert))
     console.print(f"Recovered {n} saved-but-unscored lead(s).")
     return 0
+
+
+def cmd_alert_test(a) -> int:
+    """Send a clearly-labelled TEST alert through the configured targets. No lead data is involved.
+    Without --network the webhook target is only simulated, so nothing leaves this machine."""
+    cfg = AlertConfig.from_env()
+    d = AlertDispatcher(cfg, network=a.network, mode="LIVE" if a.network else "MOCK", console_sink=_print_alert)
+    console.print(f"Alert targets: {escape(d.describe())}")
+    for p in cfg.problems():
+        console.print(f"[yellow]⚠ {escape(p)}[/]")
+    with Store(a.db) as s:
+        out = d.send_test(s)
+    table = Table(box=box.SIMPLE_HEAD)
+    table.add_column("Target"); table.add_column("Result"); table.add_column("Detail", overflow="fold")
+    for t, res in out["results"].items():
+        colour = "green" if res in ("ok", "simulated", "fallback") else "red"
+        table.add_row(t, f"[{colour}]{res}[/]", escape(out["errors"].get(t, "")))
+    console.print(table)
+    if not a.network and "webhook" in out["results"]:
+        console.print("[dim]Webhook was SIMULATED. Add --network to really POST the test alert.[/]")
+    return 1 if out["errors"] else 0
 
 
 def cmd_post(a) -> int:
@@ -298,7 +459,18 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--status", choices=[s.value for s in DraftStatus])
     q.set_defaults(fn=cmd_queue)
 
-    s = sub.add_parser("show", help="show one draft"); s.add_argument("id", type=int); s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("show", help="show one draft"); s.add_argument("id", type=int)
+    s.add_argument("--diff", action="store_true", help="compare with the original draft if it was edited")
+    s.set_defaults(fn=cmd_show)
+
+    ed = sub.add_parser("edit", help="edit a draft before approving (opens your editor; or --export / --file)")
+    ed.add_argument("id", type=int)
+    ed.add_argument("--export", metavar="FILE", help="write the draft to a text file and exit")
+    ed.add_argument("--file", metavar="FILE", help="apply an edited text file (non-interactive)")
+    ed.add_argument("--force", action="store_true", help="with --export: overwrite an existing file")
+    ed.add_argument("--yes", action="store_true", help="skip the 'Save this edit?' question (editor mode)")
+    ed.add_argument("--allow-new-links", action="store_true", help="permit links outside your approved URLs")
+    ed.set_defaults(fn=cmd_edit)
     ap = sub.add_parser("approve", help="approve a draft"); ap.add_argument("id", type=int)
     ap.set_defaults(fn=lambda a: _set(a, DraftStatus.APPROVED))
     rj = sub.add_parser("reject", help="reject a draft"); rj.add_argument("id", type=int); rj.add_argument("--note")
@@ -309,6 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
     sd.set_defaults(fn=cmd_send)
 
     au = sub.add_parser("audit", help="show the audit log"); au.add_argument("--limit", type=int, default=12)
+    au.add_argument("--prefix", help="only events starting with this, e.g. draft_ or alert_")
     au.set_defaults(fn=cmd_audit)
 
     pg = sub.add_parser("purge", help="delete leads older than N days")
@@ -322,6 +495,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     rc = sub.add_parser("recover", help="triage leads that were saved but never scored")
     rc.add_argument("--mock", action="store_true"); rc.set_defaults(fn=cmd_recover)
+
+    at = sub.add_parser("alert-test", help="send a TEST Hot-lead alert through the configured targets")
+    at.add_argument("--network", action="store_true", help="really POST to ALERT_WEBHOOK_URL (default: simulated)")
+    at.set_defaults(fn=cmd_alert_test)
 
     po = sub.add_parser("post", help="send a JSON file to the webhook (test client)")
     po.add_argument("file"); po.add_argument("--url"); po.add_argument("--secret", help="override the secret (e.g. to demo a 401)")

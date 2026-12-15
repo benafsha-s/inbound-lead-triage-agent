@@ -23,11 +23,32 @@ def scrub(text: str, secrets: tuple[str, ...] | list[str] = ()) -> str:
     return _PHONE.sub("[phone]", out)
 
 
-def mask_email(email: str | None) -> str:
+def mask_email(email: str | None, hide_domain: bool = False) -> str:
+    """p***@brightcrate.in ; with hide_domain=True: p***@b***.in (the company is not revealed)."""
     if not email:
         return "(no email)"
     user, _, domain = email.partition("@")
+    if hide_domain and "." in domain:
+        labels = domain.split(".")
+        domain = f"{labels[0][:1]}***.{labels[-1]}"
     return f"{user[:1]}***@{domain}"
+
+
+def mask_name(name: str | None) -> str | None:
+    """'Ishaan Malhotra' -> 'Ishaan M.' ; 'Ishaan' -> 'I***'"""
+    if not name or not name.strip():
+        return None
+    parts = name.split()
+    if len(parts) == 1:
+        return parts[0][:1] + "***"
+    return f"{parts[0]} " + " ".join(f"{p[:1]}." for p in parts[1:])
+
+
+def mask_words(text: str | None) -> str | None:
+    """'NorthPeak Logistics' -> 'N*** L***'"""
+    if not text or not text.strip():
+        return None
+    return " ".join(w[:1] + "***" for w in text.split())
 
 
 def mask_ip(ip: str | None) -> str:

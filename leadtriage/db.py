@@ -7,11 +7,15 @@ Guarantees enforced here (not in the UI):
   * A lead is inserted atomically with its `ingested` audit row, BEFORE any scoring happens.
   * Duplicate leads are impossible (PRIMARY KEY + INSERT OR IGNORE), even under concurrent requests.
   * Draft status flow: pending_approval -> approved -> sent ; pending_approval -> rejected ; approved -> rejected.
+    The only way back to pending_approval is `edit_draft` on an approved draft, which REVOKES the approval.
+  * An approval is bound to the SHA-256 of the exact subject+body that was approved; `send` re-checks it.
   * The audit log contains ids, tiers and counts, never names, emails or message text, so it can be
     kept after personal data is purged.
 """
 from __future__ import annotations
 
+import difflib
+import hashlib
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -42,7 +46,10 @@ CREATE TABLE IF NOT EXISTS drafts (
   lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
   tier TEXT, subject TEXT, body TEXT,
   status TEXT NOT NULL DEFAULT 'pending_approval',
-  engine TEXT, created_at TEXT, reviewed_at TEXT, reviewer_note TEXT, sent_at TEXT
+  engine TEXT, created_at TEXT, reviewed_at TEXT, reviewer_note TEXT, sent_at TEXT,
+  orig_subject TEXT, orig_body TEXT,     -- first-generation text, kept once a draft has been edited
+  edit_count INTEGER NOT NULL DEFAULT 0, edited_at TEXT, edited_by TEXT,
+  approved_hash TEXT, approved_by TEXT   -- approval is bound to the exact subject+body
 );
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,6 +79,26 @@ TRANSITIONS = {
 }
 
 _TIER_ORDER = "CASE t.tier WHEN 'Hot' THEN 0 WHEN 'Warm' THEN 1 ELSE 2 END"
+_DRAFT_MIGRATIONS = (
+    ("orig_subject", "TEXT"), ("orig_body", "TEXT"), ("edit_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("edited_at", "TEXT"), ("edited_by", "TEXT"), ("approved_hash", "TEXT"), ("approved_by", "TEXT"),
+)
+
+
+def draft_hash(subject: str, body: str) -> str:
+    """Fingerprint of exactly what a human approves (and what would be sent)."""
+    return hashlib.sha256(f"{subject}\n\n{body}".encode("utf-8")).hexdigest()
+
+
+def diff_stats(old: str, new: str) -> tuple[int, int]:
+    """(characters added, characters removed): sizes only, never the text itself (keeps the audit log PII-free)."""
+    added = removed = 0
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if tag in ("replace", "delete"):
+            removed += i2 - i1
+        if tag in ("replace", "insert"):
+            added += j2 - j1
+    return added, removed
 _FILL_FIELDS = ("name", "company", "role")
 
 
@@ -107,6 +134,29 @@ class Store:
             self.conn.execute("PRAGMA journal_mode = WAL")   # readers never block the single writer
         if init_schema:
             self.conn.executescript(SCHEMA + AUDIT_TRIGGERS)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Upgrade databases created by earlier versions in place (idempotent, safe to run on every start)."""
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(drafts)")}
+        for col, ddl in _DRAFT_MIGRATIONS:
+            if col not in have:
+                try:
+                    self.conn.execute(f"ALTER TABLE drafts ADD COLUMN {col} {ddl}")
+                except sqlite3.OperationalError as e:      # another process won the race
+                    if "duplicate column" not in str(e).lower():
+                        raise
+        self.conn.commit()
+        # Drafts approved before approvals were content-bound could not have been edited (no edit feature existed),
+        # so binding them to their current text now is faithful to what the human approved.
+        legacy = self.conn.execute(
+            "SELECT id, lead_id, subject, body FROM drafts WHERE status = 'approved' AND approved_hash IS NULL").fetchall()
+        for r in legacy:
+            h = draft_hash(r["subject"], r["body"])
+            self.conn.execute("UPDATE drafts SET approved_hash = ? WHERE id = ?", (h, r["id"]))
+            self._audit("approval_content_bound", r["lead_id"], r["id"], {"reason": "migration", "content_sha256": h[:16]})
+        if legacy:
+            self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -127,10 +177,15 @@ class Store:
         self._audit(event, lead_id, draft_id, detail)
         self.conn.commit()
 
-    def audit(self, limit: int = 30, lead_id: str | None = None) -> list[sqlite3.Row]:
-        sql, args = "SELECT * FROM audit_log", []
+    def audit(self, limit: int = 30, lead_id: str | None = None, prefix: str | None = None) -> list[sqlite3.Row]:
+        where, args = [], []
         if lead_id:
-            sql, args = sql + " WHERE lead_id = ?", [lead_id]
+            where.append("lead_id = ?")
+            args.append(lead_id)
+        if prefix:
+            where.append("event LIKE ? ESCAPE '\\'")
+            args.append(prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
+        sql = "SELECT * FROM audit_log" + (" WHERE " + " AND ".join(where) if where else "")
         return self.conn.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
 
     # ---- leads -----------------------------------------------------------
@@ -227,6 +282,7 @@ class Store:
     _DRAFT_SQL = """
       SELECT d.id AS draft_id, d.status, d.subject, d.body, d.engine AS draft_engine,
              d.reviewer_note, d.reviewed_at, d.sent_at,
+             d.orig_subject, d.orig_body, d.edit_count, d.edited_at, d.edited_by, d.approved_hash, d.approved_by,
              l.id AS lead_id, l.name, l.email, l.company, l.role, l.channel, l.message,
              t.tier, t.score, t.reason, t.ai_note, t.needs_review, t.suggested_action,
              t.engine AS triage_engine, t.signals, t.scope_summary
@@ -241,19 +297,84 @@ class Store:
             sql, args = sql + " WHERE d.status = ?", (status,)
         return self.conn.execute(f"{sql} ORDER BY {_TIER_ORDER}, t.score DESC, d.id", args).fetchall()
 
-    def set_status(self, draft_id: int, new: DraftStatus, note: str | None = None) -> None:
-        row = self.conn.execute("SELECT status, lead_id FROM drafts WHERE id = ?", (draft_id,)).fetchone()
-        if row is None:
-            raise KeyError(f"no draft with id {draft_id}")
-        if new.value not in TRANSITIONS[row["status"]]:
-            raise ValueError(f"illegal transition {row['status']} -> {new.value}")
-        stamp = now()
-        self.conn.execute(
-            "UPDATE drafts SET status = ?, reviewed_at = COALESCE(reviewed_at, ?), reviewer_note = COALESCE(?, reviewer_note),"
-            " sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END WHERE id = ?",
-            (new.value, stamp, note, new.value, stamp, draft_id))
-        self.conn.commit()
-        self.log(f"draft_{new.value}", row["lead_id"], draft_id, note=note)
+    def set_status(self, draft_id: int, new: DraftStatus, note: str | None = None,
+                   reviewer: str | None = None) -> None:
+        """Move a draft along the approval flow. Approving binds the approval to the draft's exact current text."""
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")                      # check-then-write must be atomic
+            row = self.conn.execute(
+                "SELECT status, lead_id, subject, body, edit_count FROM drafts WHERE id = ?", (draft_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"no draft with id {draft_id}")
+            if new.value not in TRANSITIONS[row["status"]]:
+                raise ValueError(f"illegal transition {row['status']} -> {new.value}")
+            stamp = now()
+            detail: dict = {"note": note}
+            if reviewer:
+                detail["reviewer"] = reviewer
+            if new == DraftStatus.APPROVED:
+                h = draft_hash(row["subject"], row["body"])
+                self.conn.execute(
+                    "UPDATE drafts SET status = ?, reviewed_at = COALESCE(reviewed_at, ?), "
+                    "reviewer_note = COALESCE(?, reviewer_note), approved_hash = ?, approved_by = ? WHERE id = ?",
+                    (new.value, stamp, note, h, reviewer, draft_id))
+                detail.update(content_sha256=h[:16], edit_count=row["edit_count"], edited=bool(row["edit_count"]))
+            else:
+                self.conn.execute(
+                    "UPDATE drafts SET status = ?, reviewed_at = COALESCE(reviewed_at, ?), "
+                    "reviewer_note = COALESCE(?, reviewer_note), "
+                    "sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END WHERE id = ?",
+                    (new.value, stamp, note, new.value, stamp, draft_id))
+            self._audit(f"draft_{new.value}", row["lead_id"], draft_id, detail)
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def edit_draft(self, draft_id: int, subject: str, body: str, reviewer: str | None = None) -> dict:
+        """Replace a draft's subject/body (callers validate first, see edit.apply_edit).
+
+        * Only pending_approval or approved drafts can be edited; rejected/sent are final.
+        * Editing an APPROVED draft revokes the approval: what gets sent is always exactly what a human approved.
+        * The audit row stores hashes and character counts, never the text.
+        * Nothing in the webhook/server code can reach this method.
+        """
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.conn.execute(
+                "SELECT status, lead_id, subject, body, edit_count FROM drafts WHERE id = ?", (draft_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"no draft with id {draft_id}")
+            if row["status"] not in (DraftStatus.PENDING.value, DraftStatus.APPROVED.value):
+                raise ValueError(f"draft #{draft_id} is '{row['status']}' and can no longer be edited")
+            if subject == row["subject"] and body == row["body"]:
+                self.conn.rollback()
+                return {"changed": False, "edit_count": row["edit_count"], "approval_revoked": False}
+            before, after = draft_hash(row["subject"], row["body"]), draft_hash(subject, body)
+            revoked = row["status"] == DraftStatus.APPROVED.value
+            added, removed = diff_stats(f"{row['subject']}\n{row['body']}", f"{subject}\n{body}")
+            self.conn.execute(
+                "UPDATE drafts SET subject = ?, body = ?, edit_count = edit_count + 1, edited_at = ?, edited_by = ?, "
+                "orig_subject = COALESCE(orig_subject, ?), orig_body = COALESCE(orig_body, ?) WHERE id = ?",
+                (subject, body, now(), reviewer, row["subject"], row["body"], draft_id))
+            if revoked:
+                self.conn.execute(
+                    "UPDATE drafts SET status = ?, approved_hash = NULL, approved_by = NULL, reviewed_at = NULL "
+                    "WHERE id = ?", (DraftStatus.PENDING.value, draft_id))
+            self._audit("draft_edited", row["lead_id"], draft_id, {
+                "edit_no": row["edit_count"] + 1, "reviewer": reviewer,
+                "before_sha256": before[:16], "after_sha256": after[:16],
+                "subject_changed": subject != row["subject"], "body_changed": body != row["body"],
+                "chars_added": added, "chars_removed": removed, "approval_revoked": revoked})
+            if revoked:
+                self._audit("draft_approval_revoked", row["lead_id"], draft_id,
+                            {"reason": "content edited after approval", "reviewer": reviewer})
+            self.conn.commit()
+            return {"changed": True, "edit_count": row["edit_count"] + 1, "approval_revoked": revoked,
+                    "before_sha256": before, "after_sha256": after}
+        except Exception:
+            self.conn.rollback()
+            raise
 
     # ---- LLM daily budget ------------------------------------------------
     def reserve_llm_call(self, day: str, cap: int) -> bool:

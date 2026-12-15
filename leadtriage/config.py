@@ -4,6 +4,7 @@ Everything you'd tune for a different client lives here (or in .env).
 """
 from __future__ import annotations
 
+import getpass
 import os
 from dataclasses import dataclass
 
@@ -51,7 +52,19 @@ def _num(name: str, default: float) -> float:
         return float(default)
 
 
+def _reviewer() -> str:
+    """Recorded in the audit trail next to every edit / approval. Override with REVIEWER_NAME."""
+    name = os.getenv("REVIEWER_NAME", "").strip()
+    if name:
+        return name[:60]
+    try:
+        return getpass.getuser()[:60]
+    except Exception:  # noqa: BLE001 - some service accounts have no username
+        return "unknown"
+
+
 PROFILE = load_profile()
+REVIEWER = _reviewer()
 DB_PATH = os.getenv("DB_PATH", "leads.db")
 MODEL = os.getenv("LEAD_AGENT_MODEL", "claude-haiku-5-5")
 

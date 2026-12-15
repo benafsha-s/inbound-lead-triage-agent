@@ -16,12 +16,10 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import os
 import secrets as pysecrets
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Mapping
@@ -31,6 +29,7 @@ from .db import Store
 from .llm import SafeLLM
 from .normalize import ALIASES, _key
 from .pipeline import ingest, judge
+from .ratelimit import RateLimiter
 from .safety import mask_ip
 
 logger = logging.getLogger("leadtriage.webhook")
@@ -110,53 +109,12 @@ class _Reject(Exception):
 
 
 # --------------------------------------------------------------------------
-# Rate limiter (sliding window, per key, in memory)
-# --------------------------------------------------------------------------
-class RateLimiter:
-    def __init__(self, limit: int, window_s: float = 60.0, max_keys: int = 10_000,
-                 clock: Callable[[], float] = time.monotonic):
-        self.limit, self.window, self.max_keys, self.clock = limit, window_s, max_keys, clock
-        self._hits: dict[str, deque] = {}
-        self._denied: set[str] = set()
-        self._lock = threading.Lock()
-
-    def check(self, key: str) -> tuple[bool, int, bool]:
-        """-> (allowed, retry_after_seconds, first_denial_in_this_episode)."""
-        now = self.clock()
-        with self._lock:
-            dq = self._hits.get(key)
-            if dq is None:
-                if len(self._hits) >= self.max_keys:
-                    self._evict(now)
-                dq = self._hits[key] = deque()
-            while dq and now - dq[0] >= self.window:
-                dq.popleft()
-            if len(dq) >= self.limit:
-                retry = max(1, math.ceil(dq[0] + self.window - now))
-                first = key not in self._denied
-                self._denied.add(key)
-                return False, retry, first
-            dq.append(now)
-            self._denied.discard(key)
-            return True, 0, False
-
-    def _evict(self, now: float) -> None:
-        for k in [k for k, dq in self._hits.items() if not dq or now - dq[-1] >= self.window]:
-            self._hits.pop(k, None)
-            self._denied.discard(k)
-        if len(self._hits) >= self.max_keys:           # still full: drop the oldest 10%
-            for k in list(self._hits)[: max(1, self.max_keys // 10)]:
-                self._hits.pop(k, None)
-                self._denied.discard(k)
-
-
-# --------------------------------------------------------------------------
 # Service
 # --------------------------------------------------------------------------
 class WebhookService:
     def __init__(self, config: WebhookConfig, db_path: str, llm: SafeLLM, profile: Profile = PROFILE,
-                 clock: Callable[[], float] = time.monotonic):
-        self.cfg, self.db_path, self.llm, self.profile = config, db_path, llm, profile
+                 clock: Callable[[], float] = time.monotonic, alerts=None):
+        self.cfg, self.db_path, self.llm, self.profile, self.alerts = config, db_path, llm, profile, alerts
         self.limiter = RateLimiter(config.rate_limit_per_min, 60.0, clock=clock)
         Store(db_path).close()  # create the schema once; request handlers skip it
 
@@ -281,7 +239,7 @@ class WebhookService:
                 return self._duplicate(store, lead.id, ip, rid)
 
             store.log("webhook_accepted", lead.id, request_id=rid, ip=mask_ip(ip))
-            outcome = judge(lead, store, self.llm, self.profile)   # JUDGE SECOND (never raises on scoring errors)
+            outcome = judge(lead, store, self.llm, self.profile, self.alerts)   # JUDGE SECOND, then alert if Hot
 
         return Response(201, {"status": "accepted", "lead_id": lead.id, "draft_id": outcome.draft_id,
                               "draft_status": "pending_approval", "mode": self.mode})

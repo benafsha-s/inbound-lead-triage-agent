@@ -1,0 +1,13 @@
+# Example edit for the Hot lead sample (data/webhook/hot_lead.json).
+# Lines starting with '#' above the Subject line are ignored.
+Subject: Re: automating your quote follow-ups - quick call this week?
+
+Hi Ishaan,
+
+Thanks for the detail on NorthPeak's quote follow-ups and the Zoho-to-WhatsApp flow. That is squarely what we build, and a 4-week start is realistic.
+
+The quickest next step is a 20-30 minute call to confirm scope and a sensible investment range. You can grab a slot here: https://cal.com/your-handle/intro-call
+
+Speak soon,
+Alex
+Acme Digital Studio

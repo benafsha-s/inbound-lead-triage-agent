@@ -119,4 +119,5 @@ class TriageResult(BaseModel):
     scope_summary: str | None = None
     missing_info: list[str] = Field(default_factory=list)
     signals: list[Signal] = Field(default_factory=list)
+    scope_tags: list[str] = Field(default_factory=list)   # fixed vocabulary only (safe to show in alerts); not persisted
     error: str | None = None

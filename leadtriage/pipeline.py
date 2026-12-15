@@ -15,15 +15,19 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .config import PROFILE, Profile
-from .db import Store
+from .db import Store, draft_hash
 from .drafts import decline_hint, template_draft, validate_draft
 from .llm import SafeLLM
 from .models import DraftContent, DraftStatus, Lead, LLMTriage, Tier, TriageResult
 from .normalize import normalize
 from .rules import SKIP_LLM_KINDS, evaluate
 from .triage import reconcile
+
+if TYPE_CHECKING:  # alerts are optional; importing lazily avoids a hard dependency cycle
+    from .alerts import AlertDispatcher
 
 logger = logging.getLogger("leadtriage.pipeline")
 
@@ -132,31 +136,51 @@ def _manual_review(lead: Lead, store: Store, profile: Profile, err_type: str) ->
     return Outcome(lead, result, draft_id, draft, "template")
 
 
-def judge(lead: Lead, store: Store, llm: SafeLLM, profile: Profile = PROFILE) -> Outcome:
-    """Score + draft an already-saved lead. Falls back to manual review instead of raising on scoring errors."""
+def _notify_if_hot(outcome: Outcome, store: Store, alerts: "AlertDispatcher | None") -> None:
+    """Alert AFTER everything is committed. Nothing in here may raise or change the outcome."""
+    if alerts is None or outcome.triage.tier != Tier.HOT:
+        return
     try:
-        return _judge(lead, store, llm, profile)
+        alerts.dispatch(outcome, store)
+    except Exception as e:  # noqa: BLE001 - belt and braces: dispatch() is already defensive
+        logger.error("alert dispatch crashed lead=%s error=%s", outcome.lead.id[:8], type(e).__name__)
+        try:
+            store.log("alert_failed", outcome.lead.id, None, stage="dispatch", error=type(e).__name__)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def judge(lead: Lead, store: Store, llm: SafeLLM, profile: Profile = PROFILE,
+          alerts: "AlertDispatcher | None" = None) -> Outcome:
+    """Score + draft an already-saved lead. Falls back to manual review instead of raising on scoring errors.
+    A Hot result triggers a (failure-isolated) alert once the triage and draft are safely committed."""
+    try:
+        outcome = _judge(lead, store, llm, profile)
     except Exception as e:  # noqa: BLE001
         logger.error("triage failed lead=%s error=%s", lead.id[:8], type(e).__name__)
         store.log("triage_failed", lead.id, error=type(e).__name__)
-        return _manual_review(lead, store, profile, type(e).__name__)
+        outcome = _manual_review(lead, store, profile, type(e).__name__)
+    _notify_if_hot(outcome, store, alerts)
+    return outcome
 
 
-def process(record: dict, source: str, store: Store, llm: SafeLLM, profile: Profile = PROFILE) -> Outcome | None:
+def process(record: dict, source: str, store: Store, llm: SafeLLM, profile: Profile = PROFILE,
+            alerts: "AlertDispatcher | None" = None) -> Outcome | None:
     """File/CLI path. Returns None for duplicates; raises ValueError for unusable input."""
     lead, created = ingest(record, source, store)
     if not created:
         store.log("duplicate_skipped", lead.id, source=source)
         return None
-    return judge(lead, store, llm, profile)
+    return judge(lead, store, llm, profile, alerts)
 
 
-def run_file(path: Path, store: Store, llm: SafeLLM, profile: Profile = PROFILE):
+def run_file(path: Path, store: Store, llm: SafeLLM, profile: Profile = PROFILE,
+             alerts: "AlertDispatcher | None" = None):
     """-> (outcomes, notes). Bad records are logged and skipped; the batch always completes."""
     outcomes, notes = [], []
     for i, rec in enumerate(load_records(path), 1):
         try:
-            out = process(rec, f"file:{path.name}", store, llm, profile)
+            out = process(rec, f"file:{path.name}", store, llm, profile, alerts)
             if out is None:
                 notes.append(f"row {i}: duplicate skipped")
             else:
@@ -167,12 +191,13 @@ def run_file(path: Path, store: Store, llm: SafeLLM, profile: Profile = PROFILE)
     return outcomes, notes
 
 
-def recover_untriaged(store: Store, llm: SafeLLM, profile: Profile = PROFILE) -> int:
+def recover_untriaged(store: Store, llm: SafeLLM, profile: Profile = PROFILE,
+                      alerts: "AlertDispatcher | None" = None) -> int:
     """Triage any lead that was saved but never scored (crash, power loss, DB error). Safe to run any time."""
     leads = store.untriaged_leads()
     for lead in leads:
         store.log("recovery_started", lead.id)
-        judge(lead, store, llm, profile)
+        judge(lead, store, llm, profile, alerts)
     return len(leads)
 
 
@@ -184,6 +209,10 @@ def send_draft(store: Store, draft_id: int) -> str:
     if row["status"] != DraftStatus.APPROVED.value:
         store.log("send_blocked", row["lead_id"], draft_id, status=row["status"])
         raise PermissionError(f"Draft {draft_id} is '{row['status']}'. Human approval is required before sending.")
-    # >>> v1: simulation only. Replace with SMTP / Gmail API once you want real sends. <<<
-    store.set_status(draft_id, DraftStatus.SENT, note="simulated send (v1 has no outbound integration)")
+    if not row["approved_hash"] or row["approved_hash"] != draft_hash(row["subject"], row["body"]):
+        # The text is not what a human approved (edited or tampered with after approval): refuse.
+        store.log("send_blocked", row["lead_id"], draft_id, status=row["status"], reason="content_changed_after_approval")
+        raise PermissionError(f"Draft {draft_id} changed after it was approved. Review and approve it again.")
+    # >>> Simulation only. Replace with SMTP / Gmail API once you want real sends. <<<
+    store.set_status(draft_id, DraftStatus.SENT, note="simulated send (no outbound integration yet)")
     return row["email"] or "(no email on file)"

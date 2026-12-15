@@ -72,5 +72,6 @@ def reconcile(lead: Lead, rules: RuleResult, llm_out: LLMTriage | None, engine: 
         rule_tier=rules.tier, llm_tier=llm_tier, confidence=confidence, needs_review=needs_review,
         engine=engine, model=model, suggested_action=suggested_action(tier, rules),
         scope_summary=llm_out.scope_summary if llm_out else lead.message[:120],
-        missing_info=rules.missing_info, signals=rules.signals + rules.hard_flags, error=error,
+        missing_info=rules.missing_info, signals=rules.signals + rules.hard_flags, scope_tags=rules.scope_tags,
+        error=error,
     )
