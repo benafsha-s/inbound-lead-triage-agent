@@ -17,6 +17,7 @@ from leadtriage.budget import LLMBudget
 from leadtriage.db import Store
 from leadtriage.llm import MockLLM, SafeLLM
 from leadtriage.pipeline import ingest, recover_untriaged
+from leadtriage.replay import sign
 from leadtriage.safety import RedactingFormatter, mask_ip, scrub
 from leadtriage.server import make_server, setup_logging
 from leadtriage.webhook import WEBHOOK_PATH, RateLimiter, Request, WebhookConfig, WebhookService
@@ -137,17 +138,21 @@ def test_missing_or_wrong_secret_is_401_and_logged(tmp_path, secret, caplog):
 
 
 def test_hmac_signature_accepted_and_tampering_rejected(tmp_path):
-    svc, _ = make(tmp_path)
+    # v5: signatures cover "<timestamp>." + body and need an X-Timestamp header (replay protection; see tests/test_security_v5.py)
+    clock = Clock()
+    svc, _ = make(tmp_path, clock=clock)
+    ts = str(int(clock()))
     body = json.dumps(GOOD).encode()
-    sig = "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
-    ok = post(svc, secret=None, raw=body, headers={"X-Signature-256": sig})
+    sig = sign(SECRET, ts, body)
+    hdrs = {"X-Signature-256": sig, "X-Timestamp": ts}
+    ok = post(svc, secret=None, raw=body, headers=hdrs)
     assert ok.status == 201
-    tampered = post(svc, secret=None, raw=body.replace(b"Person", b"Mallory"), headers={"X-Signature-256": sig})
+    tampered = post(svc, secret=None, raw=body.replace(b"Person", b"Mallory"), headers=hdrs)
     assert tampered.status == 401
-    wrong_key = "sha256=" + hmac.new(b"another-secret-entirely", body, hashlib.sha256).hexdigest()
-    assert post(svc, secret=None, raw=body, headers={"X-Signature-256": wrong_key}).status == 401
+    wrong_key = sign("another-secret-entirely", ts, body)
+    assert post(svc, secret=None, raw=body, headers={"X-Signature-256": wrong_key, "X-Timestamp": ts}).status == 401
     # a valid plain secret must not rescue a bad signature
-    assert post(svc, raw=body, headers={"X-Signature-256": "sha256=00"}).status == 401
+    assert post(svc, raw=body, headers={"X-Signature-256": "sha256=00", "X-Timestamp": ts}).status == 401
 
 
 def test_server_fails_closed_without_a_strong_secret(tmp_path):

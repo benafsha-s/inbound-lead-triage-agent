@@ -201,8 +201,12 @@ def recover_untriaged(store: Store, llm: SafeLLM, profile: Profile = PROFILE,
     return len(leads)
 
 
-def send_draft(store: Store, draft_id: int) -> str:
-    """The ONLY path to 'sent'. Refuses anything a human has not approved."""
+def require_sendable(store: Store, draft_id: int):
+    """THE gate. Returns the draft row only if a human approved EXACTLY the text that is stored right now.
+
+    Used by `send_draft` and by `outbox.export_approved`. Nothing reachable from the webhook, the form adapter or the
+    mailbox connector calls it (tests/test_connectors.py scans for that).
+    """
     row = store.get_draft(draft_id)
     if row is None:
         raise KeyError(f"no draft with id {draft_id}")
@@ -213,6 +217,12 @@ def send_draft(store: Store, draft_id: int) -> str:
         # The text is not what a human approved (edited or tampered with after approval): refuse.
         store.log("send_blocked", row["lead_id"], draft_id, status=row["status"], reason="content_changed_after_approval")
         raise PermissionError(f"Draft {draft_id} changed after it was approved. Review and approve it again.")
-    # >>> Simulation only. Replace with SMTP / Gmail API once you want real sends. <<<
+    return row
+
+
+def send_draft(store: Store, draft_id: int) -> str:
+    """The ONLY path to 'sent'. Refuses anything a human has not approved."""
+    row = require_sendable(store, draft_id)
+    # >>> Simulation only. Replace with SMTP / Gmail API once you want real sends, and keep require_sendable() above it. <<<
     store.set_status(draft_id, DraftStatus.SENT, note="simulated send (no outbound integration yet)")
     return row["email"] or "(no email on file)"

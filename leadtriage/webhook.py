@@ -1,42 +1,53 @@
-"""Step 2: the inbound webhook, as a framework-agnostic core.
+"""Step 2 + v5: the inbound webhook, as a framework-agnostic core.
 
 `WebhookService.handle(Request) -> Response` contains EVERY guardrail, so it can be unit-tested without a
 network and mounted behind any HTTP server (the stdlib adapter lives in server.py).
 
+PUBLIC SURFACE (exactly two routes; everything else is 404, by design):
+    POST /webhook/lead   write-only: creates ONE lead + ONE pending_approval draft. Cannot read, edit, approve or send.
+    GET  /health         status-only: {"status": "ok", "mode": ...}. No counts, no data.
+Queue, audit, edit, approve, send and export exist ONLY as operator CLI commands on the machine itself.
+
 Order of checks (cheapest and least-trusting first):
-    route -> rate limit -> body size -> shared secret / HMAC -> content type -> JSON -> plain-text sanitising
+    route -> client IP (trusted proxy only) -> persistent rate limit -> body size -> auth (secret, or HMAC + fresh timestamp +
+    not-replayed) -> content type -> JSON -> form adapter (forbidden fields refused, allowlist, plain text)
     -> SAVE (atomic, with `ingested` audit row) -> duplicate check -> JUDGE (rules firewall, LLM or offline fallback)
 
 Responses never contain: stack traces, exception text, input values, emails/phones, the tier or the score
-(spammers must not be able to tune payloads against the scorer).
+(spammers must not be able to tune payloads against the scorer). Every audit row written here is stamped
+actor=webhook_form, source_channel=webhook.
 """
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import logging
 import os
 import secrets as pysecrets
-import threading
+import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Callable, Mapping
 
+from .clients import MIN_SECRET_LEN, ClientSettings, secret_problem
 from .config import PROFILE, Profile
+from .connectors.base import FORM_IDENTITY, SOURCE_FORM, IntakeRejected
+from .connectors.form import sanitize_form
 from .db import Store
 from .llm import SafeLLM
-from .normalize import ALIASES, _key
+from .netutil import parse_networks, resolve_client_ip
 from .pipeline import ingest, judge
-from .ratelimit import RateLimiter
+from .ratelimit import RateLimiter, SqliteRateLimiter    # RateLimiter re-exported: v4 tests import it from here
+from .replay import ReplayGuard, sign
 from .safety import mask_ip
 
 logger = logging.getLogger("leadtriage.webhook")
 
 WEBHOOK_PATH = "/webhook/lead"
-MIN_SECRET_LEN = 16
-_MESSAGE_KEYS = frozenset(ALIASES["message"])
+HEALTH_PATH = "/health"
+PUBLIC_ROUTES = frozenset({("POST", WEBHOOK_PATH), ("GET", HEALTH_PATH)})   # the complete public API. Tests pin this.
+AUTH_MODES = ("both", "hmac", "secret")
 
 
 # --------------------------------------------------------------------------
@@ -53,34 +64,77 @@ class WebhookConfig:
     rate_limit_per_min: int = 30           # per client IP
     dedupe_window_s: int = 600             # "double-click" window; identical leads are never duplicated at all
     max_concurrent: int = 16
+    # ---- v5 ----
+    client_id: str = "default"             # which client this process serves (see clients.py)
+    previous_secret: str = ""              # accepted during secret rotation, then removed
+    auth_mode: str = "both"                # hmac = signed+timestamped only | secret = X-Webhook-Secret only | both
+    replay_window_s: int = 300             # max clock skew AND replay-cache lifetime for signed requests
+    trusted_proxies: tuple[str, ...] = ()  # CIDRs/IPs of YOUR reverse proxy; only then is client_ip_header believed
+    client_ip_header: str = "x-forwarded-for"
+    strict_fields: bool = False            # True: any field outside the allowlist is refused (422) instead of dropped
+    live: bool = False                     # --live: weak/demo secrets are refused
 
     @classmethod
-    def from_env(cls) -> "WebhookConfig":
-        def num(name: str, default: int) -> int:
-            try:
-                return int(os.getenv(name, str(default)))
-            except ValueError:
-                return default
-
+    def from_env(cls, settings: ClientSettings | None = None, live: bool = False) -> "WebhookConfig":
+        st = settings or ClientSettings.from_env()
+        proxies = tuple(p.strip() for p in st.get("WEBHOOK_TRUSTED_PROXIES").split(",") if p.strip())
         return cls(
-            secret=os.getenv("WEBHOOK_SECRET", "").strip(),
-            host=os.getenv("WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1",
-            port=num("WEBHOOK_PORT", 8787),
-            max_body_bytes=num("WEBHOOK_MAX_BODY_BYTES", 10_240),
-            max_message_chars=num("WEBHOOK_MAX_MESSAGE_CHARS", 4_000),
-            rate_limit_per_min=num("WEBHOOK_RATE_LIMIT_PER_MIN", 30),
-            dedupe_window_s=num("WEBHOOK_DEDUPE_WINDOW_S", 600),
-            max_concurrent=num("WEBHOOK_MAX_CONCURRENT", 16),
+            secret=st.secret,
+            host=st.get("WEBHOOK_HOST", "127.0.0.1") or "127.0.0.1",
+            port=st.get_int("WEBHOOK_PORT", 8787),
+            max_body_bytes=st.get_int("WEBHOOK_MAX_BODY_BYTES", 10_240),
+            max_message_chars=st.get_int("WEBHOOK_MAX_MESSAGE_CHARS", 4_000),
+            rate_limit_per_min=st.get_int("WEBHOOK_RATE_LIMIT_PER_MIN", 30),
+            dedupe_window_s=st.get_int("WEBHOOK_DEDUPE_WINDOW_S", 600),
+            max_concurrent=st.get_int("WEBHOOK_MAX_CONCURRENT", 16),
+            client_id=st.client_id,
+            previous_secret=st.previous_secret,
+            auth_mode=st.get("WEBHOOK_AUTH_MODE", "both").lower() or "both",
+            replay_window_s=st.get_int("WEBHOOK_REPLAY_WINDOW_S", 300),
+            trusted_proxies=proxies,
+            client_ip_header=st.get("WEBHOOK_CLIENT_IP_HEADER", "x-forwarded-for").lower() or "x-forwarded-for",
+            strict_fields=st.get("WEBHOOK_STRICT_FIELDS", "0") in ("1", "true", "yes"),
+            live=live,
         )
 
-    def problem(self) -> str | None:
-        """A reason the server must refuse to start, or None. Fail closed: no secret, no server."""
-        if len(self.secret) < MIN_SECRET_LEN:
-            return (f"WEBHOOK_SECRET is missing or shorter than {MIN_SECRET_LEN} characters. "
-                    "Generate one with:  py -c \"import secrets; print(secrets.token_urlsafe(32))\"")
+    def problems(self) -> list[str]:
+        """Every reason the server must refuse to start. Fail closed: no strong secret, no server."""
+        out: list[str] = []
+        label = "WEBHOOK_SECRET" if self.client_id == "default" else f"CLIENT_{self.client_id.upper().replace('-', '_')}_WEBHOOK_SECRET"
+        if (p := secret_problem(self.secret, live=self.live, label=label)):
+            out.append(p)
+        if self.previous_secret:
+            if (p := secret_problem(self.previous_secret, live=self.live, label=label + "_PREVIOUS")):
+                out.append(p)
+            elif self.previous_secret == self.secret:
+                out.append("the previous secret equals the current one; remove it or rotate properly")
         if self.rate_limit_per_min < 1 or self.max_body_bytes < 256 or self.max_concurrent < 1:
-            return "rate limit, body size and concurrency settings must be positive"
-        return None
+            out.append("rate limit, body size and concurrency settings must be positive")
+        if self.auth_mode not in AUTH_MODES:
+            out.append(f"WEBHOOK_AUTH_MODE must be one of {', '.join(AUTH_MODES)}")
+        if not 30 <= self.replay_window_s <= 3600:
+            out.append("WEBHOOK_REPLAY_WINDOW_S must be between 30 and 3600 seconds")
+        try:
+            parse_networks(self.trusted_proxies)
+        except ValueError:
+            out.append("WEBHOOK_TRUSTED_PROXIES must be a comma-separated list of IPs or CIDRs")
+        return out
+
+    def problem(self) -> str | None:
+        p = self.problems()
+        return p[0] if p else None
+
+    def warnings(self) -> list[str]:
+        """Things that are allowed but worth a human's attention (shown in the startup banner)."""
+        w: list[str] = []
+        if self.live and self.auth_mode != "hmac":
+            w.append("WEBHOOK_AUTH_MODE is not 'hmac': the plain shared-secret header is not replay-protected. "
+                     "Prefer signed requests for production.")
+        if self.host not in ("127.0.0.1", "localhost", "::1") and not self.trusted_proxies:
+            w.append("listening on a non-loopback address with no TRUSTED_PROXIES: put a TLS reverse proxy in front")
+        if self.trusted_proxies and self.host not in ("127.0.0.1", "localhost", "::1"):
+            w.append("trusted proxies are set but the server is reachable directly: bind to 127.0.0.1 so only the proxy connects")
+        return w
 
 
 # --------------------------------------------------------------------------
@@ -103,20 +157,23 @@ class Response:
     headers: dict = field(default_factory=dict)
 
 
-class _Reject(Exception):
-    def __init__(self, status: int, code: str):
-        self.status, self.code = status, code
-
-
 # --------------------------------------------------------------------------
 # Service
 # --------------------------------------------------------------------------
 class WebhookService:
     def __init__(self, config: WebhookConfig, db_path: str, llm: SafeLLM, profile: Profile = PROFILE,
-                 clock: Callable[[], float] = time.monotonic, alerts=None):
+                 clock: Callable[[], float] = time.time, alerts=None, limiter=None):
+        """`clock` must be wall-clock seconds (the default). It drives the persistent rate limiter AND the signed-request
+        freshness check, so tests inject a fake one; a monotonic clock would be meaningless after a restart."""
         self.cfg, self.db_path, self.llm, self.profile, self.alerts = config, db_path, llm, profile, alerts
-        self.limiter = RateLimiter(config.rate_limit_per_min, 60.0, clock=clock)
-        Store(db_path).close()  # create the schema once; request handlers skip it
+        self.clock = clock
+        Store(db_path).close()  # create / migrate the schema once; request handlers skip it
+        self.limiter = limiter or SqliteRateLimiter(db_path, config.rate_limit_per_min, 60.0, clock=clock)
+        self.replay = ReplayGuard(db_path, config.replay_window_s, clock=clock)
+        try:
+            self._proxies = parse_networks(config.trusted_proxies)
+        except ValueError:
+            self._proxies = ()                                  # config.problems() already refuses to start with this
 
     @property
     def mode(self) -> str:
@@ -127,6 +184,8 @@ class WebhookService:
     def handle(self, req: Request) -> Response:
         rid = pysecrets.token_hex(4)
         t0 = time.perf_counter()
+        hdrs = {k.lower(): v for k, v in req.headers.items()}
+        req = replace(req, client_ip=resolve_client_ip(req.client_ip, hdrs, self._proxies, self.cfg.client_ip_header))
         try:
             resp = self._route(req, rid)
         except Exception as e:  # noqa: BLE001 - last line of defence: generic body, type-only log
@@ -143,60 +202,71 @@ class WebhookService:
         return resp
 
     # ---- helpers -----------------------------------------------------------
+    def _store(self) -> Store:
+        """Every connection this service opens stamps its audit rows actor=webhook_form / source_channel=webhook."""
+        actor, channel = FORM_IDENTITY
+        return Store(self.db_path, init_schema=False, actor=actor, source_channel=channel)
+
     def _audit(self, event: str, lead_id: str | None = None, **detail) -> None:
         """Best-effort audit write for events that have no open Store (blocked / rejected requests)."""
         try:
-            with Store(self.db_path, init_schema=False) as s:
+            with self._store() as s:
                 s.log(event, lead_id, None, **detail)
         except Exception as e:  # noqa: BLE001 - never let an audit hiccup change the HTTP answer
             logger.error("audit write failed event=%s error=%s", event, type(e).__name__)
 
     def _authorized(self, headers: Mapping[str, str], body: bytes) -> tuple[bool, str]:
-        secret = self.cfg.secret
-        if len(secret) < MIN_SECRET_LEN:
+        """-> (ok, reason). The reason goes to the audit log only; the caller always sees a plain 401.
+
+        Signed mode:  X-Timestamp: <unix seconds>   X-Signature-256: sha256=HMAC(secret, "<timestamp>." + body)
+        The signature must match, the timestamp must be fresh, and the exact signature must not have been used before.
+        A request that carries a signature is judged ONLY on the signature: a valid plain secret cannot rescue a bad one.
+        """
+        cfg = self.cfg
+        secrets = [x for x in (cfg.secret, cfg.previous_secret) if len(x) >= MIN_SECRET_LEN]
+        if len(cfg.secret) < MIN_SECRET_LEN or not secrets:
             return False, "server_misconfigured"
         sig = headers.get("x-signature-256")
-        if sig:  # HMAC-SHA256 of the raw body, GitHub-style: "sha256=<hex>"
-            expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-            return hmac.compare_digest(sig.strip().encode(), expected.encode()), "bad_signature"
+        if sig and cfg.auth_mode != "secret":
+            ts = (headers.get("x-timestamp") or "").strip()
+            fresh, why = self.replay.fresh(ts)
+            if not fresh:
+                return False, why
+            sig = sig.strip()
+            matches = [hmac.compare_digest(sig.encode("utf-8", "ignore"), sign(k, ts, body).encode()) for k in secrets]
+            if not any(matches):
+                return False, "bad_signature"
+            if not self.replay.register(cfg.client_id, sig):          # only AFTER the HMAC checked out
+                return False, "replayed"
+            return True, ""
+        if cfg.auth_mode == "hmac":
+            return False, "signature_required"
         given = headers.get("x-webhook-secret")
         if given is None:
             return False, "missing_secret"
-        return hmac.compare_digest(given.encode("utf-8", "ignore"), secret.encode()), "bad_secret"
-
-    def _sanitize(self, obj: object) -> dict[str, str]:
-        """Every value becomes PLAIN TEXT. Only scalar fields survive; nested objects, arrays and booleans are ignored."""
-        if not isinstance(obj, dict):
-            raise _Reject(400, "invalid_payload")
-        out: dict[str, str] = {}
-        for k, v in list(obj.items())[:60]:
-            if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, (str, int, float)):
-                continue
-            key, text = _key(k)[:64], str(v)
-            if key in _MESSAGE_KEYS:
-                if len(text) > self.cfg.max_message_chars:
-                    raise _Reject(413, "message_too_long")
-            else:
-                text = text[: self.cfg.max_field_chars]
-            out.setdefault(key, text)
-        return out
+        matches = [hmac.compare_digest(given.encode("utf-8", "ignore"), k.encode()) for k in secrets]
+        return any(matches), "bad_secret"
 
     # ---- routing -----------------------------------------------------------
     def _route(self, req: Request, rid: str) -> Response:
         headers = {k.lower(): v for k, v in req.headers.items()}
         path = req.path.split("?", 1)[0]
-        ip = req.client_ip
+        ip = req.client_ip                                         # already resolved: socket peer, or proxy-reported if trusted
 
-        if path == "/health":
+        if path == HEALTH_PATH:
             if req.method != "GET":
                 return Response(405, {"error": "method_not_allowed"}, {"Allow": "GET"})
             return Response(200, {"status": "ok", "mode": self.mode})
         if path != WEBHOOK_PATH:
-            return Response(404, {"error": "not_found"})          # no approve/send routes exist, by design
+            return Response(404, {"error": "not_found"})          # no queue/audit/edit/approve/send routes exist, by design
         if req.method != "POST":
             return Response(405, {"error": "method_not_allowed"}, {"Allow": "POST"})
 
-        allowed, retry, first = self.limiter.check(ip)             # before auth: floods and brute force cost us ~nothing
+        try:
+            allowed, retry, first = self.limiter.check(ip)         # before auth: floods and brute force cost us ~nothing
+        except sqlite3.Error as e:                                 # cannot count -> cannot safely admit: fail closed
+            logger.error("rate limiter unavailable: %s", type(e).__name__)
+            return Response(503, {"error": "busy"}, {"Retry-After": "2"})
         if not allowed:
             if first:                                              # one audit row per episode, not per request
                 self._audit("webhook_rate_limited", ip=mask_ip(ip), retry_after_s=retry,
@@ -208,7 +278,11 @@ class WebhookService:
             self._audit("webhook_rejected", reason="body_too_large", ip=mask_ip(ip), declared_bytes=declared)
             return Response(413, {"error": "payload_too_large", "max_bytes": self.cfg.max_body_bytes})
 
-        ok, why = self._authorized(headers, req.body)
+        try:
+            ok, why = self._authorized(headers, req.body)
+        except sqlite3.Error as e:                                 # replay cache unavailable: fail closed
+            logger.error("replay guard unavailable: %s", type(e).__name__)
+            return Response(503, {"error": "busy"}, {"Retry-After": "2"})
         if not ok:
             self._audit("webhook_blocked", reason=why, ip=mask_ip(ip), request_id=rid)
             logger.warning("req=%s blocked reason=%s ip=%s", rid, why, mask_ip(ip))
@@ -220,17 +294,20 @@ class WebhookService:
 
         try:
             obj = json.loads(req.body.decode("utf-8"))
-            record = self._sanitize(obj)
-        except _Reject as r:
-            self._audit("webhook_rejected", reason=r.code, ip=mask_ip(ip))
+            sub = sanitize_form(obj, max_message_chars=self.cfg.max_message_chars,
+                                max_field_chars=self.cfg.max_field_chars, strict_fields=self.cfg.strict_fields)
+        except IntakeRejected as r:
+            # r.detail holds OUR labels for forbidden fields ("approved", "tier"...), never the caller's raw strings
+            self._audit("webhook_rejected", reason=r.code, ip=mask_ip(ip), request_id=rid, **r.detail)
             return Response(r.status, {"error": r.code})
         except (UnicodeDecodeError, ValueError, RecursionError):
             self._audit("webhook_rejected", reason="invalid_json", ip=mask_ip(ip))
             return Response(400, {"error": "invalid_json"})
 
-        with Store(self.db_path, init_schema=False) as store:
+        with self._store() as store:
             try:
-                lead, created = ingest(record, "webhook", store, {"ip": mask_ip(ip), "request_id": rid})  # SAVE FIRST
+                lead, created = ingest(sub.record, SOURCE_FORM, store,
+                                       {"ip": mask_ip(ip), "request_id": rid, "dropped_fields": sub.dropped})  # SAVE FIRST
             except ValueError:
                 store.log("webhook_rejected", reason="no_message", ip=mask_ip(ip))
                 return Response(422, {"error": "message_required"})

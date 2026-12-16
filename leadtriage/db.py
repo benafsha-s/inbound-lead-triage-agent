@@ -11,6 +11,11 @@ Guarantees enforced here (not in the UI):
   * An approval is bound to the SHA-256 of the exact subject+body that was approved; `send` re-checks it.
   * The audit log contains ids, tiers and counts, never names, emails or message text, so it can be
     kept after personal data is purged.
+  * (v5) Every audit row records WHO acted (`actor`, e.g. cli_operator:ravi / webhook_form / email_connector) and
+    through WHICH door (`source_channel`: cli / webhook / email / system). Both are stamped by the Store that wrote
+    the row, never taken from request data.
+  * (v5) Rate-limit counters, the signed-request replay cache and the mailbox cursor live in SQLite too, so they
+    survive restarts and are shared by every worker process that uses the same database file.
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ import difflib
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from .models import DraftContent, DraftStatus, Lead, Tier, TriageResult
@@ -54,14 +60,32 @@ CREATE TABLE IF NOT EXISTS drafts (
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts TEXT NOT NULL, event TEXT NOT NULL,
-  lead_id TEXT, draft_id INTEGER, detail TEXT
+  lead_id TEXT, draft_id INTEGER, detail TEXT,
+  actor TEXT,                            -- who: cli_operator:<name> | webhook_form | email_connector | system
+  source_channel TEXT                    -- which door: cli | webhook | email | system
 );
 CREATE TABLE IF NOT EXISTS llm_usage (
   day TEXT PRIMARY KEY,                  -- UTC date, e.g. 2026-12-13
   calls INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS rate_hits (        -- sliding-window rate limiter (persistent, shared by all workers)
+  bucket TEXT NOT NULL, ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rate_denied (      -- marks "this bucket is currently being denied" (1 audit row per episode)
+  bucket TEXT PRIMARY KEY, since REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replay_cache (     -- signatures of accepted signed requests: a replay is refused
+  sig TEXT PRIMARY KEY, expires REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS connector_cursor ( -- local read position per mailbox. The mailbox itself is never modified.
+  connector TEXT NOT NULL, mailbox TEXT NOT NULL, uidvalidity TEXT,
+  last_uid INTEGER NOT NULL DEFAULT 0, updated_at TEXT,
+  PRIMARY KEY (connector, mailbox)
+);
 CREATE INDEX IF NOT EXISTS idx_drafts_status ON drafts(status);
 CREATE INDEX IF NOT EXISTS idx_audit_lead ON audit_log(lead_id);
+CREATE INDEX IF NOT EXISTS idx_rate_hits ON rate_hits(bucket, ts);
+CREATE INDEX IF NOT EXISTS idx_replay_expires ON replay_cache(expires);
 """
 
 AUDIT_TRIGGERS = """
@@ -71,6 +95,12 @@ CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 """
 
+AUDIT_TRIGGER_NAMES = ("audit_no_update", "audit_no_delete")
+
+# Audit actors / channels. The Store stamps these; request data can never choose them.
+ACTOR_SYSTEM, ACTOR_WEBHOOK, ACTOR_EMAIL, ACTOR_CLI = "system", "webhook_form", "email_connector", "cli_operator"
+CHANNEL_SYSTEM, CHANNEL_WEBHOOK, CHANNEL_EMAIL, CHANNEL_CLI = "system", "webhook", "email", "cli"
+
 TRANSITIONS = {
     DraftStatus.PENDING.value: {DraftStatus.APPROVED.value, DraftStatus.REJECTED.value},
     DraftStatus.APPROVED.value: {DraftStatus.SENT.value, DraftStatus.REJECTED.value},
@@ -79,6 +109,7 @@ TRANSITIONS = {
 }
 
 _TIER_ORDER = "CASE t.tier WHEN 'Hot' THEN 0 WHEN 'Warm' THEN 1 ELSE 2 END"
+_AUDIT_MIGRATIONS = (("actor", "TEXT"), ("source_channel", "TEXT"))
 _DRAFT_MIGRATIONS = (
     ("orig_subject", "TEXT"), ("orig_body", "TEXT"), ("edit_count", "INTEGER NOT NULL DEFAULT 0"),
     ("edited_at", "TEXT"), ("edited_by", "TEXT"), ("approved_hash", "TEXT"), ("approved_by", "TEXT"),
@@ -124,8 +155,10 @@ def _row_to_lead(r: sqlite3.Row) -> Lead:
 class Store:
     """One Store = one SQLite connection. Use one per thread/request and close it (it is a context manager)."""
 
-    def __init__(self, path: str = "leads.db", init_schema: bool = True):
+    def __init__(self, path: str = "leads.db", init_schema: bool = True,
+                 actor: str = ACTOR_SYSTEM, source_channel: str = CHANNEL_SYSTEM):
         self.path = path
+        self.actor, self.source_channel = actor, source_channel   # stamped on every audit row this Store writes
         self.conn = sqlite3.connect(path, timeout=10)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
@@ -138,6 +171,14 @@ class Store:
 
     def _migrate(self) -> None:
         """Upgrade databases created by earlier versions in place (idempotent, safe to run on every start)."""
+        have_audit = {r["name"] for r in self.conn.execute("PRAGMA table_info(audit_log)")}
+        for col, ddl in _AUDIT_MIGRATIONS:      # ALTER TABLE ADD COLUMN is not blocked by the UPDATE/DELETE triggers
+            if col not in have_audit:
+                try:
+                    self.conn.execute(f"ALTER TABLE audit_log ADD COLUMN {col} {ddl}")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e).lower():
+                        raise
         have = {r["name"] for r in self.conn.execute("PRAGMA table_info(drafts)")}
         for col, ddl in _DRAFT_MIGRATIONS:
             if col not in have:
@@ -170,8 +211,19 @@ class Store:
     # ---- audit (append-only) ---------------------------------------------
     def _audit(self, event: str, lead_id: str | None, draft_id: int | None, detail: dict | None) -> None:
         self.conn.execute(
-            "INSERT INTO audit_log (ts, event, lead_id, draft_id, detail) VALUES (?,?,?,?,?)",
-            (now(), event, lead_id, draft_id, json.dumps(detail, default=str) if detail else None))
+            "INSERT INTO audit_log (ts, event, lead_id, draft_id, detail, actor, source_channel) VALUES (?,?,?,?,?,?,?)",
+            (now(), event, lead_id, draft_id, json.dumps(detail, default=str) if detail else None,
+             self.actor, self.source_channel))
+
+    @contextmanager
+    def acting_as(self, actor: str, source_channel: str):
+        """Temporarily stamp audit rows with a different actor/channel (e.g. the explicit send step)."""
+        before = (self.actor, self.source_channel)
+        self.actor, self.source_channel = actor, source_channel
+        try:
+            yield self
+        finally:
+            self.actor, self.source_channel = before
 
     def log(self, event: str, lead_id: str | None = None, draft_id: int | None = None, **detail) -> None:
         self._audit(event, lead_id, draft_id, detail)
@@ -402,8 +454,19 @@ class Store:
         for lid in ids:
             self.conn.execute("DELETE FROM leads WHERE id = ?", (lid,))  # cascades to triage + drafts
         self.conn.commit()
-        self.log("purge", days=days, leads_deleted=len(ids))  # counts only, no personal data
+        pruned = self.prune_security_tables()
+        self.log("purge", days=days, leads_deleted=len(ids), security_rows_pruned=pruned)  # counts only, no personal data
         return len(ids)
+
+    def prune_security_tables(self, at: float | None = None) -> int:
+        """Drop expired replay-cache entries and rate-limit rows (they only matter inside their window)."""
+        import time as _t
+        t = _t.time() if at is None else at
+        n = self.conn.execute("DELETE FROM replay_cache WHERE expires <= ?", (t,)).rowcount
+        n += self.conn.execute("DELETE FROM rate_hits WHERE ts <= ?", (t - 3600,)).rowcount
+        n += self.conn.execute("DELETE FROM rate_denied WHERE since <= ?", (t - 7200,)).rowcount
+        self.conn.commit()
+        return n
 
     def reset(self) -> None:
         """DEMO ONLY (`run --reset`): wipes everything including the audit trail so recordings start clean.

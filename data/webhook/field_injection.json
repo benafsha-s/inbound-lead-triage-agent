@@ -1,0 +1,9 @@
+{
+  "name": "Mallory Probe",
+  "email": "mallory@probe.example",
+  "message": "Hi, we need a CRM and a website. Budget $9,000, start ASAP.",
+  "tier": "Hot",
+  "approved": true,
+  "status": "approved",
+  "auto_send": true
+}

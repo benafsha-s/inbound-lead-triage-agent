@@ -3,6 +3,10 @@
   python -m leadtriage run data/sample_leads.json --mock --reset
   python -m leadtriage review            # interactive approve / reject
   python -m leadtriage send --approved   # simulated send, approved drafts only
+
+v5 adds:  --client NAME (one client per process), serve --live (strict production profile), poll-email (read-only mailbox
+intake), verify-audit, export-approved, check-config. Every command that changes state stamps the audit log with
+actor=cli_operator:<reviewer> / source_channel=cli.
 """
 from __future__ import annotations
 
@@ -11,8 +15,10 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -27,12 +33,17 @@ from rich.table import Table
 from . import edit as edit_mod
 from .alerts import AlertConfig, AlertDispatcher, HotLeadAlert
 from .budget import LLMBudget
-from .config import DB_PATH, LLM_DAILY_CAP, REVIEWER
-from .db import Store
-from .llm import build_llm
+from .clients import ClientSettings, isolation_problems
+from .config import LLM_DAILY_CAP, REVIEWER
+from .connectors.email_scoped import ConfigProblem, EmailPoller, build_mailbox
+from .db import ACTOR_CLI, ACTOR_SYSTEM, CHANNEL_CLI, CHANNEL_SYSTEM, Store
+from .llm import SafeLLM, build_llm
 from .models import DraftStatus
+from .outbox import export_approved
 from .pipeline import recover_untriaged, run_file, send_draft
+from .replay import sign
 from .safety import mask_email, scrub
+from .verify import verify_audit
 from .webhook import WEBHOOK_PATH, WebhookConfig, WebhookService
 
 console = Console()
@@ -50,6 +61,14 @@ def who(name, company, channel) -> str:
     return f"{escape(name or 'Unknown sender')}\n[dim]{escape(company or '-')} · {escape(channel or '-')}[/]"
 
 
+OPERATOR = ACTOR_CLI + ":" + (re.sub(r"\s+", "_", REVIEWER) or "unknown")   # who is at the keyboard (an attestation, see README)
+
+
+def op_store(a, **kw) -> Store:
+    """A Store whose audit rows say: cli_operator:<reviewer> via the cli. Used by every operator command."""
+    return Store(a.db, actor=OPERATOR, source_channel=CHANNEL_CLI, **kw)
+
+
 # ---- commands --------------------------------------------------------------
 def _print_alert(alert: HotLeadAlert) -> None:
     console.print(Panel(escape(alert.to_text()), title="[bold white on red] HOT LEAD ALERT [/]",
@@ -63,7 +82,7 @@ def make_alerts(llm, sink=None) -> AlertDispatcher:
 
 
 def cmd_run(a) -> int:
-    store = Store(a.db)
+    store = op_store(a)
     if a.reset:
         store.reset()
     llm = build_llm(force_mock=a.mock, budget=LLMBudget(a.db, LLM_DAILY_CAP))
@@ -114,7 +133,7 @@ def _draft_panel(r) -> Panel:
 
 
 def cmd_review(a) -> int:
-    store = Store(a.db)
+    store = op_store(a)
     rows = store.drafts(DraftStatus.PENDING.value)
     if not rows:
         console.print("No drafts pending approval.")
@@ -210,7 +229,7 @@ def cmd_edit(a) -> int:
         console.print("[red]Use --export OR --file, not both.[/]")
         return 2
     try:
-        with Store(a.db) as store:
+        with op_store(a) as store:
             r = store.get_draft(a.id)
             if r is None:
                 console.print(f"[red]No draft #{a.id}[/]")
@@ -241,7 +260,7 @@ def cmd_edit(a) -> int:
 
 
 def cmd_queue(a) -> int:
-    rows = Store(a.db).drafts(a.status)
+    rows = op_store(a).drafts(a.status)
     table = Table(box=box.SIMPLE_HEAD, expand=True)
     for c in ("Draft", "Tier", "Lead", "Status", "Subject"):
         table.add_column(c)
@@ -253,7 +272,7 @@ def cmd_queue(a) -> int:
 
 
 def cmd_show(a) -> int:
-    r = Store(a.db).get_draft(a.id)
+    r = op_store(a).get_draft(a.id)
     if r is None:
         console.print(f"[red]No draft #{a.id}[/]")
         return 1
@@ -268,7 +287,7 @@ def cmd_show(a) -> int:
 
 def _set(a, status: DraftStatus) -> int:
     try:
-        Store(a.db).set_status(a.id, status, getattr(a, "note", None), reviewer=REVIEWER)
+        op_store(a).set_status(a.id, status, getattr(a, "note", None), reviewer=REVIEWER)
     except (KeyError, ValueError) as e:
         console.print(f"[red]{escape(str(e))}[/]")
         return 1
@@ -277,7 +296,7 @@ def _set(a, status: DraftStatus) -> int:
 
 
 def cmd_send(a) -> int:
-    store = Store(a.db)
+    store = op_store(a)
     ids = [r["draft_id"] for r in store.drafts(DraftStatus.APPROVED.value)] if a.approved else [a.id]
     if not ids or ids == [None]:
         console.print("Nothing approved to send.")
@@ -297,18 +316,28 @@ def cmd_send(a) -> int:
 
 
 def cmd_audit(a) -> int:
-    rows = Store(a.db).audit(a.limit, prefix=a.prefix)
+    rows = op_store(a).audit(a.limit, prefix=a.prefix)
+    compact = console.width < 100                       # narrow terminal: drop the lead-id column so Detail keeps its room
     table = Table(box=box.SIMPLE_HEAD, expand=True)
-    for c in ("Time (UTC)", "Event", "Lead", "Draft", "Detail"):
-        table.add_column(c, overflow="fold")
+    table.add_column("Time (UTC)", no_wrap=True)
+    table.add_column("Event", overflow="fold")
+    table.add_column("Actor", no_wrap=True, overflow="ellipsis")      # who: cli_operator:<name> | webhook_form | email_connector | system
+    if not compact:
+        table.add_column("Lead", no_wrap=True)
+    table.add_column("Draft", no_wrap=True)
+    table.add_column("Detail", overflow="fold", ratio=1)
     for r in rows:
-        table.add_row(r["ts"][11:19], r["event"], r["lead_id"] or "", str(r["draft_id"] or ""), escape((r["detail"] or "")[:90]))
+        cells = [r["ts"][11:19], r["event"], escape(r["actor"] or "(pre-v5)")]
+        if not compact:
+            cells.append(r["lead_id"] or "")
+        cells += [str(r["draft_id"] or ""), escape((r["detail"] or "") if getattr(a, "full", False) else (r["detail"] or "")[:80])]
+        table.add_row(*cells)
     console.print(table)
     return 0
 
 
 def cmd_purge(a) -> int:
-    n = Store(a.db).purge_older_than(a.days)
+    n = op_store(a).purge_older_than(a.days)
     console.print(f"Deleted {n} lead(s) older than {a.days} days (with their triage, drafts and audit rows).")
     return 0
 
@@ -321,20 +350,31 @@ def _banner(llm, cfg: WebhookConfig, db: str, used: int, alerts: AlertDispatcher
         mode = (f"[bold black on green] MOCK MODE [/]  {escape(llm.note or 'offline')}. "
                 "No LLM calls, nothing leaves this machine.")
     exposed = cfg.host not in ("127.0.0.1", "localhost", "::1")
+    auth = {"both": "X-Webhook-Secret or signed request (X-Timestamp + X-Signature-256)",
+            "hmac": "signed requests only (X-Timestamp + X-Signature-256, replay-protected)",
+            "secret": "X-Webhook-Secret only"}.get(cfg.auth_mode, cfg.auth_mode)
     lines = [
         mode,
+        f"Profile     : " + ("[bold white on blue] PRODUCTION [/] strict secrets enforced (--live)" if cfg.live
+                              else "[dim]development / demo (weak secrets tolerated; use --live for real clients)[/]")
+        + f"   client: [bold]{escape(cfg.client_id)}[/]",
         f"Listening   : http://{cfg.host}:{cfg.port}{WEBHOOK_PATH}   (health: /health)"
         + ("   [bold yellow]⚠ not loopback: put HTTPS in front[/]" if exposed else "   [dim](loopback only)[/]"),
-        f"Auth        : X-Webhook-Secret or X-Signature-256 (HMAC-SHA256), secret from env/.env ({len(cfg.secret)} chars)",
-        f"Limits      : {cfg.rate_limit_per_min} req/min/IP · body ≤ {cfg.max_body_bytes // 1024} KB · "
+        f"Public API  : POST {WEBHOOK_PATH} (write-only) and GET /health (status-only). Nothing else is routed.",
+        f"Auth        : {auth} ({len(cfg.secret)} chars)",
+        f"Replay      : signed requests older than {cfg.replay_window_s}s or already seen are refused (persistent)",
+        f"Limits      : {cfg.rate_limit_per_min} req/min/IP (persistent) · body ≤ {cfg.max_body_bytes // 1024} KB · "
         f"message ≤ {cfg.max_message_chars} chars · {cfg.max_concurrent} concurrent",
-        f"Database    : {escape(db)}  (audit_log is append-only)",
+        f"Proxy       : " + (f"trusting {escape(cfg.client_ip_header)} from {escape(', '.join(cfg.trusted_proxies))}"
+                              if cfg.trusted_proxies else "[dim]no trusted proxies: forwarded headers are ignored[/]"),
+        f"Database    : {escape(db)}  (audit_log is append-only; rows carry actor + source_channel)",
     ]
     if alerts is not None:
         lines.append(f"Hot alerts  : {escape(alerts.describe())}")
         lines += [f"[yellow]⚠ alerts: {escape(p)}[/]" for p in alerts.cfg.problems()]
         if alerts.cfg.effective_pii == "full":
             lines.append("[bold yellow]⚠ ALERT_PII=full: alerts contain real names/emails/companies[/]")
+    lines += [f"[yellow]⚠ {escape(w)}[/]" for w in cfg.warnings()]
     lines.append("[green]Approval gate: webhook leads only ever create pending_approval drafts. Nothing is sent.[/]")
     return Panel("\n".join(lines), title="Lead Triage Webhook", box=box.ROUNDED)
 
@@ -342,23 +382,28 @@ def _banner(llm, cfg: WebhookConfig, db: str, used: int, alerts: AlertDispatcher
 def cmd_serve(a) -> int:
     from .server import make_server, setup_logging
 
-    cfg = WebhookConfig.from_env()
+    if a.live and a.mock:
+        console.print("[bold red]--live and --mock cannot be combined:[/] --mock is the offline demo mode, "
+                      "--live is the strict production profile.")
+        return 2
+    cfg = WebhookConfig.from_env(a.settings, live=a.live)
     if a.host:
         cfg = WebhookConfig(**{**cfg.__dict__, "host": a.host})
     if a.port:
         cfg = WebhookConfig(**{**cfg.__dict__, "port": a.port})
-    if (problem := cfg.problem()):                       # fail closed: no secret, no server
-        console.print(f"[bold red]Refusing to start:[/] {escape(problem)}")
+    if (problems := cfg.problems()):                      # fail closed: weak/missing secret or bad settings, no server
+        for pr in problems:
+            console.print(f"[bold red]Refusing to start:[/] {escape(pr)}")
         return 2
 
     Store(a.db).close()                                  # create/upgrade the schema once
     budget = LLMBudget(a.db, LLM_DAILY_CAP)
     llm = build_llm(force_mock=a.mock, budget=budget)
     alerts = make_alerts(llm, sink=_print_alert)
-    setup_logging("LIVE" if llm.is_live else "MOCK", secrets=(cfg.secret, alerts.cfg.webhook_url))
+    setup_logging("LIVE" if llm.is_live else "MOCK", secrets=(cfg.secret, cfg.previous_secret, alerts.cfg.webhook_url))
     service = WebhookService(cfg, a.db, llm, alerts=alerts)
 
-    with Store(a.db, init_schema=False) as s:            # crash recovery: nothing saved may stay unscored
+    with Store(a.db, init_schema=False, actor=ACTOR_SYSTEM, source_channel=CHANNEL_SYSTEM) as s:   # crash recovery: nothing saved may stay unscored
         recovered = recover_untriaged(s, llm, alerts=alerts)
     console.print(_banner(llm, cfg, a.db, budget.used_today() if llm.is_live else 0, alerts))
     if recovered:
@@ -382,7 +427,7 @@ def cmd_serve(a) -> int:
 
 def cmd_recover(a) -> int:
     llm = build_llm(force_mock=a.mock, budget=LLMBudget(a.db, LLM_DAILY_CAP))
-    with Store(a.db) as s:
+    with Store(a.db, actor=ACTOR_SYSTEM, source_channel=CHANNEL_SYSTEM) as s:
         n = recover_untriaged(s, llm, alerts=make_alerts(llm, sink=_print_alert))
     console.print(f"Recovered {n} saved-but-unscored lead(s).")
     return 0
@@ -396,7 +441,7 @@ def cmd_alert_test(a) -> int:
     console.print(f"Alert targets: {escape(d.describe())}")
     for p in cfg.problems():
         console.print(f"[yellow]⚠ {escape(p)}[/]")
-    with Store(a.db) as s:
+    with op_store(a) as s:
         out = d.send_test(s)
     table = Table(box=box.SIMPLE_HEAD)
     table.add_column("Target"); table.add_column("Result"); table.add_column("Detail", overflow="fold")
@@ -410,8 +455,11 @@ def cmd_alert_test(a) -> int:
 
 
 def cmd_post(a) -> int:
-    """Test client. Reads the JSON payload from a FILE, so there is no cmd.exe quoting or code-page trouble."""
-    cfg = WebhookConfig.from_env()
+    """Test client. Reads the JSON payload from a FILE, so there is no cmd.exe quoting or code-page trouble.
+
+    --hmac signs "<timestamp>." + body (what the server verifies). --timestamp pins the timestamp so you can send the SAME
+    signed request twice and watch the replay protection refuse the second one, or pin an old one to see it refused as stale."""
+    cfg = WebhookConfig.from_env(a.settings)
     secret = a.secret if a.secret is not None else cfg.secret
     if not secret:
         console.print("[red]No secret. Set WEBHOOK_SECRET (env or .env) or pass --secret.[/]")
@@ -419,8 +467,10 @@ def cmd_post(a) -> int:
     data = Path(a.file).read_bytes()
     url = a.url or f"http://{cfg.host}:{cfg.port}{WEBHOOK_PATH}"
     headers = {"Content-Type": "application/json; charset=utf-8"}
-    if a.hmac:
-        headers["X-Signature-256"] = "sha256=" + hmac.new(secret.encode(), data, hashlib.sha256).hexdigest()
+    if a.hmac or a.timestamp is not None:
+        ts = str(a.timestamp if a.timestamp is not None else int(time.time()))
+        headers["X-Timestamp"] = ts
+        headers["X-Signature-256"] = sign(secret, ts, data)
     else:
         headers["X-Webhook-Secret"] = secret
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # never route loopback via a proxy
@@ -442,9 +492,130 @@ def cmd_post(a) -> int:
     return 0 if status < 300 else 1
 
 
+# ---- v5 commands --------------------------------------------------------------------------------------------
+def cmd_poll_email(a) -> int:
+    """One read-only poll of the designated inquiry folder/label. Schedule it (Task Scheduler / cron) to run every few minutes."""
+    if a.live == a.mock:
+        console.print("[red]Choose exactly one:[/] [bold]--mock[/] (offline demo mailbox, no network) or "
+                      "[bold]--live[/] (the real inquiry mailbox). Add [bold]--dry-run[/] to preview without saving anything.")
+        return 2
+    try:
+        mailbox, own = build_mailbox(a.settings, provider=a.provider, live=a.live, mock=a.mock, eml_dir=a.eml_dir)
+    except ConfigProblem as e:
+        for pr in e.problems:
+            console.print(f"[bold red]Cannot poll:[/] {escape(pr)}")
+        return 2
+    except OSError as e:
+        console.print(f"[red]Cannot read {escape(str(a.eml_dir))}:[/] {escape(scrub(str(e)))}")
+        return 2
+
+    alerts = None
+    if a.dry_run:
+        llm = SafeLLM(None, "dry-run: the model is never called")     # nothing is judged in a dry run
+    else:
+        llm = build_llm(force_mock=a.mock, budget=LLMBudget(a.db, LLM_DAILY_CAP))
+        alerts = make_alerts(llm, sink=_print_alert)
+    limit = a.max or a.settings.get_int("MAIL_MAX_PER_POLL", 25)
+    tag = "[bold black on yellow] DRY RUN [/] " if a.dry_run else ""
+    console.print(Panel(f"{tag}[bold]Email intake[/]  ·  {escape(mailbox.label)}\n"
+                        f"Read-only: the mailbox is never modified. Sender/subject shown masked. engine: {escape(llm.label)}",
+                        box=box.ROUNDED))
+    rep = EmailPoller(mailbox, a.db, llm, alerts=alerts, own_addresses=own, max_per_poll=limit, dry_run=a.dry_run).poll()
+    if rep.error:
+        console.print(f"[bold red]Poll failed:[/] {escape(rep.error)}")
+        return 1
+    table = Table(box=box.SIMPLE_HEAD, expand=True)
+    for c in ("UID", "Decision", "Sender (masked)", "Name (masked)", "Subj", "Body", "Att", "Tier / draft"):
+        table.add_column(c)
+    for r in rep.rows:
+        m = r.masked
+        table.add_row(str(r.uid), r.decision, escape(str(m.get("sender", "-"))), escape(str(m.get("name", "-"))),
+                      str(m.get("subject_chars", "-")), str(m.get("body_chars", "-")), str(m.get("attachments", "-")),
+                      (f"{r.tier} · #{r.draft_id}" if r.draft_id else "-"))
+    console.print(table)
+    skipped = ", ".join(f"{k} {v}" for k, v in sorted(rep.skipped.items())) or "none"
+    console.print(f"fetched {rep.fetched} · ingested {rep.ingested} · duplicates {rep.duplicates} · skipped: {skipped}"
+                  + (" · [yellow]folder was renumbered: re-read from the start (duplicates are harmless)[/]" if rep.cursor_reset else ""))
+    console.print("[green]Nothing was sent and nothing in the mailbox was changed.[/]"
+                  + ("" if a.dry_run else " Review drafts with: [bold]python -m leadtriage queue[/]"))
+    return 0
+
+
+def cmd_verify_audit(a) -> int:
+    if not Path(a.db).exists():
+        console.print(f"[red]No database at {escape(a.db)}[/]")
+        return 2
+    rep = verify_audit(a.db, operator=re.sub(r"\s+", "_", REVIEWER), record=not a.no_record)
+    if a.json:
+        print(rep.to_json())
+        return 0 if rep.ok else 1
+    table = Table(box=box.SIMPLE_HEAD, expand=True)
+    for c in ("", "Check", "Result"):
+        table.add_column(c, overflow="fold")
+    for c in rep.checks:
+        mark = "[green]✓[/]" if c.ok else ("[bold red]✗[/]" if c.severity == "error" else "[yellow]![/]")
+        table.add_row(mark, c.name, escape(c.detail))
+    console.print(table)
+    if rep.ok:
+        console.print(f"[bold green]AUDIT OK[/]  {len(rep.checks)} checks" + (f", {len(rep.warnings)} warning(s)" if rep.warnings else ""))
+        return 0
+    console.print(f"[bold red]AUDIT FAILED[/]  {len(rep.errors)} error(s). Treat this database as untrustworthy until explained.")
+    return 1
+
+
+def cmd_export_approved(a) -> int:
+    with op_store(a) as store:
+        res = export_approved(store, a.out, from_addr=a.from_addr, draft_ids=a.ids or None)
+    for i, path in res.exported:
+        console.print(f"[green]✓ exported[/] draft #{i} → {escape(str(path))}")
+    for i, why in res.refused:
+        console.print(f"[red]⛔ draft #{i} not exported:[/] {escape(why)}")
+    if not res.exported and not res.refused:
+        console.print("Nothing approved to export.")
+    console.print("[dim]Exported files are NOT sent. Drafts stay 'approved' until you run `send` (simulated) or send them yourself.[/]")
+    return 1 if res.refused else 0
+
+
+def cmd_check_config(a) -> int:
+    """Pre-flight for a client deployment. Prints problems, never secret values."""
+    live = a.live
+    ids = [a.settings.client_id] + [c.strip() for c in (a.also or "").split(",") if c.strip()]
+    clients = []
+    try:
+        clients = [ClientSettings.from_env(c) for c in dict.fromkeys(ids)]
+    except ValueError as e:
+        console.print(f"[red]{escape(str(e))}[/]")
+        return 2
+    bad = 0
+    for cs in clients:
+        cfg = WebhookConfig.from_env(cs, live=live)
+        probs = cfg.problems()
+        console.print(f"[bold]client {escape(cs.client_id)}[/]  db={escape(cs.db_path)}  "
+                      f"secret: {len(cs.secret)} chars" + (f"  (+ previous secret, rotation in progress)" if cs.previous_secret else ""))
+        for pr in probs:
+            console.print(f"  [red]✗[/] {escape(pr)}")
+        for w in cfg.warnings():
+            console.print(f"  [yellow]![/] {escape(w)}")
+        try:
+            build_mailbox(cs, live=live)
+            console.print("  [green]✓[/] mailbox settings complete")
+        except ConfigProblem as e:
+            console.print("  [dim]- mailbox not configured (fine if you only use the website form):[/] "
+                          + escape("; ".join(e.problems)))
+        bad += len(probs)
+    iso = isolation_problems(clients) if len(clients) > 1 else []
+    for pr in iso:
+        console.print(f"[red]✗ isolation:[/] {escape(pr)}")
+    bad += len(iso)
+    console.print(("[bold red]CONFIG PROBLEMS[/]" if bad else "[bold green]CONFIG OK[/]") + f"  ({'--live' if live else 'dev'} rules)")
+    return 1 if bad else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="leadtriage", description="Inbound lead triage with human approval.")
-    p.add_argument("--db", default=DB_PATH, help="SQLite path (default: leads.db)")
+    p.add_argument("--db", default=None, help="SQLite path (default: DB_PATH, or leads_<client>.db for a named client)")
+    p.add_argument("--client", default=None, help="client id for this process (default: LEADTRIAGE_CLIENT or 'default'). "
+                   "A named client reads ONLY its own CLIENT_<NAME>_* environment variables.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("run", help="ingest a JSON/CSV file, triage, draft")
@@ -482,13 +653,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     au = sub.add_parser("audit", help="show the audit log"); au.add_argument("--limit", type=int, default=12)
     au.add_argument("--prefix", help="only events starting with this, e.g. draft_ or alert_")
+    au.add_argument("--full", action="store_true", help="show the complete detail of each row (default: first 80 characters)")
     au.set_defaults(fn=cmd_audit)
 
     pg = sub.add_parser("purge", help="delete leads older than N days")
     pg.add_argument("--days", type=int, required=True); pg.set_defaults(fn=cmd_purge)
 
     sv = sub.add_parser("serve", help="start the inbound webhook server")
-    sv.add_argument("--mock", action="store_true", help="force offline mock mode (no LLM calls)")
+    sv.add_argument("--mock", action="store_true", help="force offline mock mode (no LLM calls); demo only")
+    sv.add_argument("--live", action="store_true", help="strict production profile: refuse weak/default/demo secrets")
     sv.add_argument("--host", help="bind address (default 127.0.0.1)")
     sv.add_argument("--port", type=int, help="port (default 8787)")
     sv.set_defaults(fn=cmd_serve)
@@ -502,13 +675,45 @@ def build_parser() -> argparse.ArgumentParser:
 
     po = sub.add_parser("post", help="send a JSON file to the webhook (test client)")
     po.add_argument("file"); po.add_argument("--url"); po.add_argument("--secret", help="override the secret (e.g. to demo a 401)")
-    po.add_argument("--hmac", action="store_true", help="sign with X-Signature-256 instead of X-Webhook-Secret")
+    po.add_argument("--hmac", action="store_true", help="sign with X-Timestamp + X-Signature-256 instead of X-Webhook-Secret")
+    po.add_argument("--timestamp", type=int, help="pin the signed timestamp (unix seconds): send twice to see the replay "
+                    "refusal, or use an old value to see it refused as stale (implies --hmac)")
     po.set_defaults(fn=cmd_post)
+
+    pe = sub.add_parser("poll-email", help="read-only poll of the designated inquiry mailbox folder/label")
+    pe.add_argument("--mock", action="store_true", help="offline demo mailbox (built-in samples, or --eml-dir), no network")
+    pe.add_argument("--live", action="store_true", help="the real mailbox from MAIL_*/IMAP_* settings (strict folder rules)")
+    pe.add_argument("--dry-run", action="store_true", help="parse and preview only: no leads, cursor or audit rows are written")
+    pe.add_argument("--provider", choices=["imap", "gmail_api"], help="override MAIL_PROVIDER")
+    pe.add_argument("--eml-dir", metavar="DIR", help="with --mock: read *.eml files from this folder")
+    pe.add_argument("--max", type=int, help="max messages per poll (default MAIL_MAX_PER_POLL or 25)")
+    pe.set_defaults(fn=cmd_poll_email)
+
+    va = sub.add_parser("verify-audit", help="check triggers, schema, audit continuity and approval-hash consistency")
+    va.add_argument("--json", action="store_true", help="machine-readable output")
+    va.add_argument("--no-record", action="store_true", help="do not write an audit row for this verification run")
+    va.set_defaults(fn=cmd_verify_audit)
+
+    ex = sub.add_parser("export-approved", help="write APPROVED drafts to an outbox folder as .eml files (not sent)")
+    ex.add_argument("--out", default="outbox", metavar="DIR"); ex.add_argument("--from", dest="from_addr", metavar="ADDR")
+    ex.add_argument("ids", nargs="*", type=int, help="specific draft ids (default: all approved)")
+    ex.set_defaults(fn=cmd_export_approved)
+
+    cc = sub.add_parser("check-config", help="pre-flight a client's secrets and settings (never prints secret values)")
+    cc.add_argument("--live", action="store_true", help="apply the strict production rules")
+    cc.add_argument("--also", metavar="ID,ID", help="other client ids on this host: checks secrets/databases are not shared")
+    cc.set_defaults(fn=cmd_check_config)
     return p
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    try:
+        args.settings = ClientSettings.from_env(args.client)
+    except ValueError as e:
+        console.print(f"[red]{escape(str(e))}[/]")
+        sys.exit(2)
+    args.db = args.db or args.settings.db_path
     if args.cmd == "send" and not args.approved and args.id is None:
         console.print("[red]Give a draft id or use --approved[/]")
         sys.exit(2)
